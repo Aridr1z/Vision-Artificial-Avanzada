@@ -1,15 +1,25 @@
 # Vision-Artificial-Avanzada — Argos
 
-Aplicación de escritorio (C# / .NET 10 / WinForms + OpenCvSharp) para inspeccionar placas ensambladas:
-pasta térmica (líneas y puntos) y tornillos, a partir de una **golden board** con ROIs. Funciona solo con CPU, pensada para un laptop
-y para lotes de miles de imágenes.
+Aplicación de escritorio (C# / .NET 10 / WinForms + OpenCvSharp) para inspeccionar placas ensambladas a partir de una
+**golden board** con zonas (ROIs): componentes faltantes, desplazados o invertidos, diferencias contra la golden (objetos
+extraños, daños), color, pasta térmica (líneas y puntos) y tornillos. Funciona solo con CPU, pensada para un laptop
+y para lotes de miles de imágenes, con una interfaz guiada por pasos para usuarios no técnicos.
+
+## Requisitos y ejecución
+
+- Windows 10/11 y [.NET 10 SDK](https://dotnet.microsoft.com/download).
+- Abrir `Argos/Argos.slnx` en Visual Studio y ejecutar el proyecto `Argos`, o desde consola:
+
+```
+dotnet run --project Argos/Argos
+```
 
 ## Proyectos
 
 | Proyecto | Qué contiene |
 |---|---|
 | `Argos/Argos.Vision` | Núcleo de visión (sin UI): modelos, registro, normalización, inspectores, pipeline por lotes |
-| `Argos/Argos` | Interfaz WinForms: editor de receta (ROIs) e inspección |
+| `Argos/Argos` | Interfaz WinForms: asistente de configuración por pasos e inspección |
 | `Argos/Argos.SelfTest` | Genera una placa sintética con defectos, valida el pipeline y mide la velocidad |
 
 ## Flujo
@@ -24,13 +34,34 @@ y para lotes de miles de imágenes.
    - `Anomaly`: diferencias contra la golden con tolerancia de posición (mín/máx local). Detecta faltantes,
      objetos extraños, daños o puentes sin programar cada caso.
    - `Color`: color medio en CIELAB comparado con la golden (ΔE): LED equivocado, cable, componente cambiado.
-   - "Enseñar / probar golden" + "Ver máscaras" muestra qué pasta detecta cada ROI, para ajustar canal/polaridad/umbral.
+   - "Probar con la golden" + "Mostrar lo que se detecta" muestra qué pasta detecta cada zona, para ajustar canal/polaridad/umbral.
 2. **Inspección** de cada imagen:
    1. Registro (IR): ORB + RANSAC (rotación + traslación + escala). Si falla, correlación de fase + ECC. Fuera de límites = FAIL.
    2. Análisis de histograma frente a la golden: el histograma decide la corrección (ninguna, ganancia+offset o
       ecualización a la golden), si aplicar flat-field por iluminación no uniforme, y enmascara los reflejos saturados.
    3. Cada ROI se recorta **ya alineada** (solo se interpola el recorte, no la imagen completa) y se inspecciona solo ahí.
    4. PASS si todas las ROIs pasan; si no, FAIL con el motivo.
+
+## Interfaz
+
+Pensada para usuarios no técnicos. Metodología:
+
+- **Asistente por pasos** (staged disclosure; NN/g lo recomienda para novatos y procesos de configuración), al estilo
+  de los "Application Steps" de los sistemas de visión comerciales. Panel derecho en modo **Configurar**:
+  1. Placa de referencia (golden) → 2. Zona de la placa (alineación) → 3. ¿Qué quieres revisar? →
+  4. Probar con la golden → 5. Guardar → 6. Inspeccionar. Cada paso muestra su estado (pendiente / hecho / aviso /
+  bloqueado) con icono y texto.
+- **Lenguaje sencillo**: "zona" en vez de ROI, tarjetas con icono y descripción, tolerancia
+  **Estricta / Normal / Flexible** en lugar de umbrales numéricos.
+- **Divulgación progresiva**: los parámetros técnicos quedan en "Opciones avanzadas" (máx. 2 niveles).
+- **ISA-101**: base neutra; verde / rojo / ámbar solo para el estado, siempre con texto o icono.
+- **Control y libertad** (heurísticas de Nielsen): deshacer/rehacer (Ctrl+Z / Ctrl+Y), Esc cancela el dibujo,
+  confirmación antes de perder cambios.
+- Modo **Inspeccionar**: veredicto grande (✔ OK / ✖ DEFECTO), contadores, % OK, progreso con tiempo restante,
+  detalle por zona e historial filtrable ("solo con defecto").
+
+Línea de comandos: `Argos.exe receta.json [--inspeccion]` abre la receta (con `--inspeccion`, directamente en modo
+inspección: acceso directo para operadores).
 
 ## Concurrencia (lote)
 

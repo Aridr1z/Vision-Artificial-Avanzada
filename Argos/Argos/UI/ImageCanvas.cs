@@ -66,6 +66,22 @@ public sealed class ImageCanvas : Control
     /// <summary>El usuario terminó de dibujar una forma (coordenadas de imagen).</summary>
     public event Action<RoiShape, List<RoiPoint>>? ShapeDrawn;
     public event EventHandler? RoiModified;
+    /// <summary>Terminó una edición completa (soltar el ratón tras mover, o flecha): punto de deshacer.</summary>
+    public event EventHandler? EditCompleted;
+    private bool _moved;
+
+    [System.ComponentModel.Browsable(false), System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string EmptyText { get; set; } = "Abra una imagen para comenzar";
+
+    public void ZoomBy(float factor)
+    {
+        if (_image is null) return;
+        var c = new Point(Width / 2, Height / 2);
+        var before = ToImage(c);
+        _zoom = Math.Clamp(_zoom * factor, 0.02f, 40f);
+        _pan = new PointF(c.X - before.X * _zoom, c.Y - before.Y * _zoom);
+        Invalidate();
+    }
     public event EventHandler? DeleteRequested;
     public event Action<PointF>? MouseImageMove;
 
@@ -97,7 +113,7 @@ public sealed class ImageCanvas : Control
         g.Clear(BackColor);
         if (_image is null)
         {
-            TextRenderer.DrawText(g, "Abra una imagen golden para comenzar", Font, ClientRectangle, Color.Gray,
+            TextRenderer.DrawText(g, EmptyText, Font, ClientRectangle, Color.Gray,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             return;
         }
@@ -265,12 +281,15 @@ public sealed class ImageCanvas : Control
                 _pan = new PointF(_pan.X + e.X - _lastMouse.X, _pan.Y + e.Y - _lastMouse.Y);
                 break;
             case DragMode.Move when SelectedRoi is not null:
+                if (ip == _dragStartImg) break;
                 SelectedRoi.Translate(ip.X - _dragStartImg.X, ip.Y - _dragStartImg.Y);
                 _dragStartImg = ip;
+                _moved = true;
                 RoiModified?.Invoke(this, EventArgs.Empty);
                 break;
             case DragMode.Vertex when SelectedRoi is not null && _vertexIndex >= 0:
                 SelectedRoi.Points[_vertexIndex] = new RoiPoint(ip.X, ip.Y);
+                _moved = true;
                 RoiModified?.Invoke(this, EventArgs.Empty);
                 break;
         }
@@ -289,6 +308,7 @@ public sealed class ImageCanvas : Control
         }
         _drag = DragMode.None;
         _vertexIndex = -1;
+        if (_moved) { _moved = false; EditCompleted?.Invoke(this, EventArgs.Empty); }
         Invalidate();
     }
 
@@ -332,6 +352,7 @@ public sealed class ImageCanvas : Control
                 SelectedRoi.Translate(e.KeyCode == Keys.Left ? -step : e.KeyCode == Keys.Right ? step : 0,
                     e.KeyCode == Keys.Up ? -step : e.KeyCode == Keys.Down ? step : 0);
                 RoiModified?.Invoke(this, EventArgs.Empty);
+                EditCompleted?.Invoke(this, EventArgs.Empty);
                 Invalidate();
                 e.Handled = true;
                 break;
