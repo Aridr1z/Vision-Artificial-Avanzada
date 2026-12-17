@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="Argos.SelfTest/Argos.SelfTest.csproj" />
+  <Project Path="Argos.Vision/Argos.Vision.csproj" />
+  <Project Path="Argos/Argos.csproj" />
+</Solution>
