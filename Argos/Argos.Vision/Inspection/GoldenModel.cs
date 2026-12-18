@@ -1,5 +1,6 @@
 using Argos.Vision.Imaging;
 using Argos.Vision.Models;
+using Argos.Vision.Registration;
 using OpenCvSharp;
 
 namespace Argos.Vision.Inspection;
@@ -66,20 +67,18 @@ public sealed class GoldenModel : IDisposable
     public Mat RegGray { get; }
     /// <summary>Máscara (reducida) de la zona de la placa usada para registrar y analizar luminancia.</summary>
     public Mat BoardMaskSmall { get; }
-    public KeyPoint[] KeyPoints { get; }
-    public Mat Descriptors { get; }
-    /// <summary>Descriptores en palabras de 64 bits para el emparejador rápido.</summary>
-    public ulong[] PackedDescriptors { get; }
+    /// <summary>Puntos de la placa para la búsqueda rápida y para la completa (imágenes difíciles).</summary>
+    public OrbFeatures FastFeatures { get; }
+    public OrbFeatures FullFeatures { get; }
     public GoldenPhotometry Photometry { get; }
     public IReadOnlyList<GoldenRoi> Rois { get; }
     public IReadOnlyList<string> Warnings { get; }
 
     private GoldenModel(Recipe recipe, Mat image, double smallScale, Mat smallBgr, Mat smallGray, Mat regGray,
-        Mat boardMask, KeyPoint[] kps, Mat desc, GoldenPhotometry photometry, List<GoldenRoi> rois, List<string> warnings)
+        Mat boardMask, OrbFeatures fast, OrbFeatures full, GoldenPhotometry photometry, List<GoldenRoi> rois, List<string> warnings)
     {
         Recipe = recipe; Image = image; SmallScale = smallScale; SmallBgr = smallBgr; SmallGray = smallGray;
-        RegGray = regGray; BoardMaskSmall = boardMask; KeyPoints = kps; Descriptors = desc;
-        PackedDescriptors = Registration.HammingMatcher.Pack(desc);
+        RegGray = regGray; BoardMaskSmall = boardMask; FastFeatures = fast; FullFeatures = full;
         Photometry = photometry; Rois = rois; Warnings = warnings;
     }
 
@@ -91,8 +90,7 @@ public sealed class GoldenModel : IDisposable
         var image = goldenBgr.Clone();
 
         double s = Math.Min(1.0, recipe.Registration.WorkWidth / (double)image.Width);
-        var smallBgr = new Mat();
-        Cv2.Resize(image, smallBgr, new Size(), s, s, InterpolationFlags.Area);
+        var smallBgr = ImageWarp.Reduce(image, s);
         var smallGray = new Mat();
         Cv2.CvtColor(smallBgr, smallGray, ColorConversionCodes.BGR2GRAY);
         var regGray = PrepareForRegistration(smallGray);
@@ -104,12 +102,11 @@ public sealed class GoldenModel : IDisposable
         foreach (var r in regAreas)
             RoiGeometry.Draw(boardMask, r.Shape, r.Points, 0, 0, s, Scalar.All(255), -1);
 
-        KeyPoint[] kps;
-        var desc = new Mat();
-        using (var orb = ORB.Create(recipe.Registration.MaxFeatures))
-            orb.DetectAndCompute(regGray, boardMask, out kps, desc);
-        if (kps.Length < recipe.Registration.MinInliers * 2)
-            warnings.Add($"La golden tiene pocos puntos característicos ({kps.Length}); el registro puede ser inestable.");
+        int max = recipe.Registration.MaxFeatures;
+        var fast = OrbFeatures.Detect(regGray, boardMask, Math.Min(OrbFeatures.FastCount, max), OrbFeatures.FastLevels);
+        var full = OrbFeatures.Detect(regGray, boardMask, max, OrbFeatures.FullLevels);
+        if (full.KeyPoints.Length < recipe.Registration.MinInliers * 2)
+            warnings.Add($"La golden tiene pocos puntos característicos ({full.KeyPoints.Length}); el registro puede ser inestable.");
 
         // El brillo de un procesador metálico cambia con el ángulo, no con la luz: si contara en el histograma,
         // la corrección de luz estropearía el resto de la placa.
@@ -161,7 +158,7 @@ public sealed class GoldenModel : IDisposable
             rois.Add(groi);
         }
 
-        return new GoldenModel(recipe, image, s, smallBgr, smallGray, regGray, boardMask, kps, desc,
+        return new GoldenModel(recipe, image, s, smallBgr, smallGray, regGray, boardMask, fast, full,
             photometry, rois, warnings);
     }
 
@@ -247,7 +244,7 @@ public sealed class GoldenModel : IDisposable
     public void Dispose()
     {
         Image.Dispose(); SmallBgr.Dispose(); SmallGray.Dispose(); RegGray.Dispose();
-        BoardMaskSmall.Dispose(); Descriptors.Dispose(); Photometry.Dispose();
+        BoardMaskSmall.Dispose(); Photometry.Dispose();
         foreach (var r in Rois) r.Dispose();
     }
 }

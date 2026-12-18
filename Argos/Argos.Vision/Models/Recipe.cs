@@ -25,7 +25,7 @@ public sealed class RegistrationSettings
     [Description("Ancho (px) al que se reduce la imagen para registrar. Menor = más rápido.")]
     public int WorkWidth { get; set; } = 1000;
 
-    [Description("Número máximo de puntos ORB.")]
+    [Description("Número máximo de puntos ORB de la búsqueda completa (se usa solo si la rápida no da una alineación segura).")]
     public int MaxFeatures { get; set; } = 2500;
 
     [Description("Mínimo de correspondencias válidas (inliers) para aceptar el registro por puntos.")]

@@ -25,32 +25,44 @@ public sealed class FeatureRegistrar : IImageRegistrar
     public RegistrationCandidate? TryRegister(GoldenModel golden, Mat testReg, Affine2D? initial, out string message)
     {
         var s = golden.Recipe.Registration;
-        if (golden.KeyPoints.Length < 4 || golden.Descriptors.Empty())
+        // La búsqueda rápida basta casi siempre; si el resultado no es seguro, se repite con la completa.
+        var fast = Attempt(golden.FastFeatures, testReg, Math.Min(OrbFeatures.FastCount, s.MaxFeatures), OrbFeatures.FastLevels, s, out message);
+        if (IsSolid(fast, s)) return fast;
+        var full = Attempt(golden.FullFeatures, testReg, s.MaxFeatures, OrbFeatures.FullLevels, s, out var fullMessage);
+        if (full is null) return fast;
+        if (fast is { } f && f.Inliers >= full.Value.Inliers) return fast;
+        message = fullMessage;
+        return full;
+    }
+
+    private static bool IsSolid(RegistrationCandidate? cand, RegistrationSettings s) =>
+        cand is { } c && c.Inliers >= Math.Max(80, 3 * s.MinInliers) && c.Quality >= 0.5;
+
+    private RegistrationCandidate? Attempt(OrbFeatures golden, Mat testReg, int count, int levels,
+        RegistrationSettings s, out string message)
+    {
+        if (golden.KeyPoints.Length < 4)
         {
             message = "golden sin puntos característicos";
             return null;
         }
-        using var orb = ORB.Create(s.MaxFeatures);
-        using var desc = new Mat();
-        orb.DetectAndCompute(testReg, null, out var kps, desc);
-        if (kps.Length < 4)
+        var test = OrbFeatures.Detect(testReg, null, count, levels);
+        if (test.KeyPoints.Length < 4)
         {
-            message = $"pocos puntos en la imagen ({kps.Length})";
+            message = $"pocos puntos en la imagen ({test.KeyPoints.Length})";
             return null;
         }
 
-        // Primero solo los puntos mejores (suele bastar); si la placa es difícil, se usan todos.
-        var query = HammingMatcher.Pack(desc);
-        var order = HammingMatcher.SpreadOrder(kps, testReg.Size(), FastQueries);
+        // Primero solo los puntos mejores; si no bastan, todos.
+        var order = HammingMatcher.SpreadOrder(test.KeyPoints, testReg.Size(), FastQueries);
         var src = new List<Point2f>();
         var dst = new List<Point2f>();
-        int fast = Math.Min(FastQueries, order.Length);
-        AddMatches(0, fast);
+        int first = Math.Min(FastQueries, order.Length);
+        AddMatches(0, first);
         var cand = Estimate(src, dst, s, out message);
-        bool solid = cand is { } c && c.Inliers >= Math.Max(80, 3 * s.MinInliers) && c.Quality >= 0.5;
-        if (!solid && fast < order.Length)
+        if (!IsSolid(cand, s) && first < order.Length)
         {
-            AddMatches(fast, order.Length);
+            AddMatches(first, order.Length);
             cand = Estimate(src, dst, s, out message);
         }
         return cand;
@@ -59,9 +71,9 @@ public sealed class FeatureRegistrar : IImageRegistrar
         {
             for (int i = from; i < to; i++)
             {
-                int t = HammingMatcher.Match(query, order[i], golden.PackedDescriptors, 0.75f);
+                int t = HammingMatcher.Match(test.Descriptors, order[i], golden.Descriptors, 0.75f);
                 if (t < 0) continue;
-                src.Add(kps[order[i]].Pt);
+                src.Add(test.KeyPoints[order[i]].Pt);
                 dst.Add(golden.KeyPoints[t].Pt);
             }
         }

@@ -47,7 +47,7 @@ recipe = Recipe.Load(recipePath); // prueba de ida y vuelta del JSON
 
 using var goldenImg = ImageIO.Read(recipe.GoldenImagePath);
 using var model = GoldenModel.Build(recipe, goldenImg, InspectorFactory.CreateDefault());
-Console.WriteLine($"Golden: {model.KeyPoints.Length} puntos ORB, {model.Rois.Count} ROIs inspeccionables");
+Console.WriteLine($"Golden: {model.FullFeatures.KeyPoints.Length} puntos ORB, {model.Rois.Count} ROIs inspeccionables");
 foreach (var w in model.Warnings) Console.WriteLine("  AVISO: " + w);
 using (var teach = OverlayRenderer.DrawTeach(model)) ImageIO.Write(Path.Combine(outDir, "golden_ensenanza.jpg"), teach);
 

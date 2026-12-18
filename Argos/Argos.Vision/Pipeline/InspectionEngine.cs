@@ -56,8 +56,7 @@ public sealed class InspectionEngine
         try
         {
             double s = g.SmallScale;
-            using var small = new Mat();
-            Cv2.Resize(testBgr, small, new Size(), s, s, InterpolationFlags.Area);
+            using var small = ImageWarp.Reduce(testBgr, s);
             using var smallGray = new Mat();
             Cv2.CvtColor(small, smallGray, ColorConversionCodes.BGR2GRAY);
             using var reg = GoldenModel.PrepareForRegistration(smallGray);
