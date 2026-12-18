@@ -16,6 +16,11 @@ public sealed partial class MainForm
     private readonly List<int> _viewIdx = new();
     private bool _onlyFails;
     private int _viewRequest;
+    /// <summary>
+    /// Guardado de resultados (informe CSV y fotos de defectos). Desactivado por ahora: la revisión no escribe nada en
+    /// disco y sus opciones no se muestran. Poner en true para recuperarlo.
+    /// </summary>
+    private static readonly bool SaveResultsEnabled = false;
     private string _outputFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Argos");
     private readonly System.Windows.Forms.Timer _drainTimer = new() { Interval = 250 };
 
@@ -96,10 +101,10 @@ public sealed partial class MainForm
         // --- Opciones (2.º nivel) ---
         var opts = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = Padding.Empty };
         _saveNg = new CheckBox { Text = "Guardar una foto marcada de cada placa con defecto", AutoSize = true, Checked = true, MaximumSize = new System.Drawing.Size(W, 0) };
-        opts.Controls.Add(_saveNg);
-        opts.Controls.Add(Btn("Carpeta de resultados…", W, FlatButton.Kind.Secondary, ChooseOutputFolder));
+        if (SaveResultsEnabled) opts.Controls.Add(_saveNg);
+        if (SaveResultsEnabled) opts.Controls.Add(Btn("Carpeta de resultados…", W, FlatButton.Kind.Secondary, ChooseOutputFolder));
         _outLabel = Para("", W, Theme.Small);
-        opts.Controls.Add(_outLabel);
+        if (SaveResultsEnabled) opts.Controls.Add(_outLabel);
         var wRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
         wRow.Controls.Add(new Label { Text = "Hilos del procesador a usar:", AutoSize = true, Margin = new Padding(0, S(4), S(6), 0) });
         _workers = new NumericUpDown { Minimum = 1, Maximum = Environment.ProcessorCount, Value = Environment.ProcessorCount, Width = S(60) };
@@ -109,9 +114,9 @@ public sealed partial class MainForm
         f.Controls.Add(AdvancedToggle("Opciones", opts));
         f.Controls.Add(opts);
 
-        f.Controls.Add(Btn("Abrir carpeta de resultados", W, FlatButton.Kind.Secondary, OpenOutputFolder));
+        if (SaveResultsEnabled) f.Controls.Add(Btn("Abrir carpeta de resultados", W, FlatButton.Kind.Secondary, OpenOutputFolder));
         _lastCsv = Para("", W, Theme.Small);
-        f.Controls.Add(_lastCsv);
+        if (SaveResultsEnabled) f.Controls.Add(_lastCsv);
 
         _drainTimer.Tick += (_, _) => DrainResults();
         UpdateOutputLabel();
@@ -381,8 +386,8 @@ public sealed partial class MainForm
         var options = new BatchOptions
         {
             Workers = (int)_workers.Value,
-            OutputFolder = Path.Combine(_outputFolder, SafeName(_recipe.Name)),
-            SaveFailImages = _saveNg.Checked
+            OutputFolder = SaveResultsEnabled ? Path.Combine(_outputFolder, SafeName(_recipe.Name)) : null, // null = no escribe nada
+            SaveFailImages = SaveResultsEnabled && _saveNg.Checked
         };
         var batch = new BatchProcessor(new InspectionEngine(model), options);
         _liveResults = batch.Results;
@@ -407,7 +412,7 @@ public sealed partial class MainForm
             var msg = $"{(summary.Cancelled ? "Revisión detenida." : "Revisión terminada.")}\n\n" +
                       $"✔ OK: {summary.Passed}\n✖ Con defecto: {summary.Failed}\n⚠ Con error: {summary.Errors}\n\n" +
                       (summary.FailuresByRoi.Count > 0 ? $"Zonas que más fallan: {string.Join(", ", top)}\n\n" : "") +
-                      "Los resultados se guardaron en la carpeta de resultados.";
+                      (SaveResultsEnabled ? "Los resultados se guardaron en la carpeta de resultados." : "Elige una fila del historial para ver cada placa.");
             MessageBox.Show(this, msg, "Argos", MessageBoxButtons.OK, summary.Failed + summary.Errors > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
         }
         catch (Exception ex) { Error("La revisión de la carpeta se interrumpió.", ex); }
@@ -419,6 +424,7 @@ public sealed partial class MainForm
             _liveResults = null;
             SetBusy(false, batch: true);
             SetStatus("Elige una fila del historial para ver la imagen.");
+            ShowCurrentRow(); // la fila que quedó marcada se ve sin tener que volver a elegirla
         }
     }
 

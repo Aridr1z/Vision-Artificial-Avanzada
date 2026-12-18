@@ -40,7 +40,8 @@ dotnet run -c Release --project Argos/Argos
      y poda de ramitas del eje. Si no basta (p. ej. pasta sobre un procesador reflejante), se enseña con los pinceles
      **"Esto es pasta" / "Esto NO es pasta"**: un clasificador por prototipos (color Lab + textura) aprende de las marcas,
      y esa zona deja de influir en la corrección de luz de la placa.
-   - Cada zona, incluida la de alineación, se puede **bloquear** para no moverla ni borrarla por accidente.
+   - Cada zona, incluida la de alineación, se puede **bloquear** por separado (candado en la tabla) para no moverla ni
+     borrarla por accidente.
 2. **Inspección** de cada imagen:
    1. Registro (IR): ORB + RANSAC (rotación + traslación + escala), con emparejador propio por POPCNT. Si falla, correlación de fase + ECC. Fuera de límites = FAIL.
    2. Análisis de histograma frente a la golden: el histograma decide la corrección (ninguna, ganancia+offset o
@@ -80,6 +81,9 @@ usan todos los hilos del procesador con prioridad baja, para no congelar la inte
 
 Patrones: Strategy (inspectores, registradores), Factory (`InspectorFactory`), Template Method (`RoiInspectorBase`),
 Chain of Responsibility (`RegistrationChain`), Producer-Consumer (`BatchProcessor`), modelo golden inmutable compartido.
+
+El guardado de resultados (CSV y fotos NG) está **desactivado por ahora** en la interfaz: los resultados solo se ven en
+pantalla. Se reactiva con `SaveResultsEnabled` en `MainForm.Inspect.cs`.
 
 ## Prueba sintética
 

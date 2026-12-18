@@ -100,9 +100,16 @@ public sealed partial class MainForm
             MultiSelect = false, HeaderStyle = ColumnHeaderStyle.Nonclickable, BorderStyle = BorderStyle.FixedSingle,
             SmallImageList = BuildTypeIcons()
         };
-        _zoneList.Columns.Add("Zona", (int)(cw * 0.38));
-        _zoneList.Columns.Add("Qué revisa", (int)(cw * 0.36));
-        _zoneList.Columns.Add("Forma", (int)(cw * 0.22));
+        _zoneList.Columns.Add("Zona", (int)(cw * 0.33));
+        _zoneList.Columns.Add("Qué revisa", (int)(cw * 0.31));
+        _zoneList.Columns.Add("Forma", (int)(cw * 0.16));
+        _zoneList.Columns.Add("Fija", (int)(cw * 0.12), HorizontalAlignment.Center);
+        _zoneList.MouseClick += (_, e) =>
+        {
+            var hit = _zoneList.HitTest(e.Location);
+            if (e.Button != MouseButtons.Left || hit.Item?.Tag is not Roi roi || hit.Item.SubItems.IndexOf(hit.SubItem) != LockColumn) return;
+            BeginInvoke(() => SetLocked(roi, !roi.Locked)); // la lista se rehace: mejor fuera de su propio evento
+        };
         _zoneList.SelectedIndexChanged += (_, _) =>
         {
             if (_updatingCard) return;
@@ -110,10 +117,7 @@ public sealed partial class MainForm
             if (!ReferenceEquals(roi, _canvas.SelectedRoi)) _canvas.Select(roi);
         };
         s3.Body.Controls.Add(_zoneList);
-        var lockRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
-        lockRow.Controls.Add(Btn("Bloquear todas", (cw - S(6)) / 2, FlatButton.Kind.Secondary, () => LockAll(true), "Evita mover o borrar por accidente las zonas y la zona de la placa (alineación)."));
-        lockRow.Controls.Add(Btn("Desbloquear", (cw - S(6)) / 2, FlatButton.Kind.Secondary, () => LockAll(false), "Permite volver a mover todas las zonas."));
-        s3.Body.Controls.Add(lockRow);
+        s3.Body.Controls.Add(Para("Clic en el candado de una zona para bloquearla o desbloquearla.", cw, Theme.Small));
         BuildZoneCard(s3.Body, cw);
 
         // ---------- Paso 4: probar ----------
@@ -357,7 +361,7 @@ public sealed partial class MainForm
         foreach (var r in _recipe.Rois)
         {
             var info = RoiCatalog.Get(r.Type);
-            var item = new ListViewItem(new[] { r.Locked ? "🔒 " + r.Name : r.Name, info.Title, RoiCatalog.ShapeName(r.Shape) }, r.Type.ToString())
+            var item = new ListViewItem(new[] { r.Name, info.Title, RoiCatalog.ShapeName(r.Shape), r.Locked ? "🔒" : "🔓" }, r.Type.ToString())
             {
                 Tag = r, ForeColor = r.Enabled ? Theme.Text : Theme.Disabled
             };
@@ -442,9 +446,7 @@ public sealed partial class MainForm
         _lockCheck.CheckedChanged += (_, _) =>
         {
             if (_updatingCard || _canvas.SelectedRoi is not { } r) return;
-            r.Locked = _lockCheck.Checked;
-            Commit();
-            SetStatus(r.Locked ? $"«{r.Name}» bloqueada." : $"«{r.Name}» desbloqueada.");
+            SetLocked(r, _lockCheck.Checked);
         };
         _card.Controls.Add(_lockCheck);
         BuildPasteBox(iw);
@@ -573,15 +575,18 @@ public sealed partial class MainForm
 
     private void ShowDetected() { if (_showDetected is not null) _showDetected.Checked = true; }
 
-    private void LockAll(bool locked)
+    private const int LockColumn = 3;
+
+    /// <summary>Bloquea o desbloquea una sola zona.</summary>
+    private void SetLocked(Roi roi, bool locked)
     {
-        if (_recipe.Rois.All(r => r.Locked == locked)) return;
-        foreach (var r in _recipe.Rois) r.Locked = locked;
+        if (roi.Locked == locked || !_recipe.Rois.Contains(roi)) return;
+        roi.Locked = locked;
         Commit();
-        SetStatus(locked ? "Todas las zonas bloqueadas, incluida la de alineación." : "Zonas desbloqueadas.");
+        SetStatus(locked ? $"«{roi.Name}» bloqueada." : $"«{roi.Name}» desbloqueada.");
     }
 
-    private void WarnLocked() => SetStatus($"«{_canvas.SelectedRoi?.Name}» está bloqueada. Desmarca «Bloquear» en su tarjeta para cambiarla.");
+    private void WarnLocked() => SetStatus($"«{_canvas.SelectedRoi?.Name}» está bloqueada. Haz clic en su candado de la tabla para cambiarla.");
 
     private void UpdateZoneCard()
     {
