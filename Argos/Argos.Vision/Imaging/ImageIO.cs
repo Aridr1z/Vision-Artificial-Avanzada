@@ -15,7 +15,13 @@ public static class ImageIO
 
     public static Mat Read(string path)
     {
-        var bytes = File.ReadAllBytes(path);
+        return Decode(File.ReadAllBytes(path), path);
+    }
+
+    /// <summary>Decodifica una imagen ya leída en memoria (el lote separa la lectura de disco del trabajo de CPU).</summary>
+    public static Mat Decode(ReadOnlySpan<byte> bytes, string path)
+    {
+        if (bytes.IsEmpty) throw new InvalidDataException($"Archivo vacío: {path}");
         var mat = Cv2.ImDecode(bytes, ImreadModes.Color);
         if (mat.Empty())
         {

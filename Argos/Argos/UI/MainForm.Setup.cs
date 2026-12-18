@@ -19,6 +19,11 @@ public sealed partial class MainForm
     private Label _tolHelp = null!;
     private CheckBox _polarityCheck = null!;
     private CheckBox _enabledCheck = null!;
+    private CheckBox _lockCheck = null!;
+    private FlowLayoutPanel _pasteBox = null!;
+    private ChoiceButton _brushPaste = null!, _brushBack = null!;
+    private Label _brushInfo = null!;
+    private TrackBar _sensitivity = null!;
     private PropertyGrid _paramGrid = null!;
     private FlowLayoutPanel _teachList = null!;
     private CheckBox? _showDetected;
@@ -36,7 +41,7 @@ public sealed partial class MainForm
         var s1 = AddStep(1, "Placa de referencia (golden)");
         int cw = s1.ContentWidth;
         s1.Body.Controls.Add(Para("Abre la foto de una placa que esté perfecta. Todas las placas se compararán contra ella.", cw));
-        s1.Body.Controls.Add(Btn("📂  Abrir imagen golden…", cw, FlatButton.Kind.Primary, OpenGolden));
+        s1.Body.Controls.Add(Btn("Abrir imagen golden…", cw, FlatButton.Kind.Primary, OpenGolden));
         _goldenInfo = Para("", cw, Theme.Small);
         s1.Body.Controls.Add(_goldenInfo);
         s1.Body.Controls.Add(Para("¿Ya tienes una receta guardada? Usa «Abrir receta…» arriba a la derecha.", cw, Theme.Small));
@@ -105,6 +110,10 @@ public sealed partial class MainForm
             if (!ReferenceEquals(roi, _canvas.SelectedRoi)) _canvas.Select(roi);
         };
         s3.Body.Controls.Add(_zoneList);
+        var lockRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        lockRow.Controls.Add(Btn("Bloquear todas", (cw - S(6)) / 2, FlatButton.Kind.Secondary, () => LockAll(true), "Evita mover o borrar por accidente las zonas y la zona de la placa (alineación)."));
+        lockRow.Controls.Add(Btn("Desbloquear", (cw - S(6)) / 2, FlatButton.Kind.Secondary, () => LockAll(false), "Permite volver a mover todas las zonas."));
+        s3.Body.Controls.Add(lockRow);
         BuildZoneCard(s3.Body, cw);
 
         // ---------- Paso 4: probar ----------
@@ -124,7 +133,7 @@ public sealed partial class MainForm
         var s5 = AddStep(5, "Guardar receta");
         s5.Body.Controls.Add(Para("Guarda la receta para usarla otro día o en otra computadora (guarda la golden en la misma carpeta).", cw));
         var saveRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
-        saveRow.Controls.Add(Btn("💾  Guardar", (cw - S(6)) / 2, FlatButton.Kind.Primary, () => SaveRecipe(false)));
+        saveRow.Controls.Add(Btn("Guardar", (cw - S(6)) / 2, FlatButton.Kind.Primary, () => SaveRecipe(false)));
         saveRow.Controls.Add(Btn("Guardar como…", (cw - S(6)) / 2, FlatButton.Kind.Secondary, () => SaveRecipe(true)));
         s5.Body.Controls.Add(saveRow);
         _saveInfo = Para("", cw, Theme.Small);
@@ -137,14 +146,18 @@ public sealed partial class MainForm
 
         // ---------- Lienzo ----------
         _canvas.ShapeDrawn += OnShapeDrawn;
-        _canvas.SelectionChanged += (_, _) => { UpdateZoneCard(); SyncListSelection(); };
+        _canvas.SelectionChanged += (_, _) => { StopBrush(); UpdateZoneCard(); SyncListSelection(); };
         _canvas.RoiModified += (_, _) => { _modelDirty = true; };
         _canvas.EditCompleted += (_, _) => Commit();
+        _canvas.LockedEditAttempted += (_, _) => WarnLocked();
+        _canvas.MarkPainted += OnMarkPainted;
+        _canvas.MarksCompleted += (_, _) => OnMarksCompleted();
         _canvas.DeleteRequested += (_, _) => DeleteSelectedZone();
         _canvas.RoiColor = r => RoiCatalog.Get(r.Type).Color;
         KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Escape && _pendingType is not null && !_inspectMode) { CancelDrawing(); }
+            else if (e.KeyCode == Keys.Escape && !_inspectMode) StopBrush();
         };
         SetShape(RoiShape.Rectangle);
         ExpandStep(0);
@@ -230,6 +243,7 @@ public sealed partial class MainForm
     private void StartDrawing(RoiType type, RoiShape defaultShape)
     {
         if (_goldenMat is null) { Info("Primero abre la imagen golden (paso 1)."); return; }
+        StopBrush();
         _pendingType = type;
         foreach (var (t, tile) in _tiles) tile.Checked = t == type;
         SetShape(defaultShape);
@@ -292,6 +306,7 @@ public sealed partial class MainForm
     private void DeleteSelectedZone()
     {
         if (_canvas.SelectedRoi is not { } roi) return;
+        if (roi.Locked) { WarnLocked(); return; }
         _recipe.Rois.Remove(roi);
         _canvas.Select(null);
         Commit();
@@ -303,6 +318,8 @@ public sealed partial class MainForm
         if (_canvas.SelectedRoi is not { } roi) return;
         var copy = new Recipe { Rois = { roi } }.Clone().Rois[0];
         copy.Name = NextName(RoiCatalog.Get(roi.Type).Prefix);
+        copy.Locked = false;
+        copy.Segmentation?.Marks.Clear(); // las marcas son de la pasta original, no de la copia
         copy.Translate(25, 25);
         _recipe.Rois.Add(copy);
         _canvas.Select(copy);
@@ -340,7 +357,7 @@ public sealed partial class MainForm
         foreach (var r in _recipe.Rois)
         {
             var info = RoiCatalog.Get(r.Type);
-            var item = new ListViewItem(new[] { r.Name, info.Title, RoiCatalog.ShapeName(r.Shape) }, r.Type.ToString())
+            var item = new ListViewItem(new[] { r.Locked ? "🔒 " + r.Name : r.Name, info.Title, RoiCatalog.ShapeName(r.Shape) }, r.Type.ToString())
             {
                 Tag = r, ForeColor = r.Enabled ? Theme.Text : Theme.Disabled
             };
@@ -420,9 +437,21 @@ public sealed partial class MainForm
         };
         _card.Controls.Add(_enabledCheck);
 
+        _lockCheck = new CheckBox { Text = "Bloquear (no se mueve ni se borra)", AutoSize = true };
+        _tips.SetToolTip(_lockCheck, "Con la zona bloqueada, arrastrar sobre ella mueve la vista, no la zona.");
+        _lockCheck.CheckedChanged += (_, _) =>
+        {
+            if (_updatingCard || _canvas.SelectedRoi is not { } r) return;
+            r.Locked = _lockCheck.Checked;
+            Commit();
+            SetStatus(r.Locked ? $"«{r.Name}» bloqueada." : $"«{r.Name}» desbloqueada.");
+        };
+        _card.Controls.Add(_lockCheck);
+        BuildPasteBox(iw);
+
         var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, S(6), 0, 0) };
         row.Controls.Add(Btn("⧉  Duplicar", (iw - S(6)) / 2, FlatButton.Kind.Secondary, DuplicateSelectedZone, "Crear una copia de esta zona"));
-        row.Controls.Add(Btn("🗑  Eliminar", (iw - S(6)) / 2, FlatButton.Kind.Danger, DeleteSelectedZone, "Eliminar la zona (Supr). Ctrl+Z deshace."));
+        row.Controls.Add(Btn("Eliminar", (iw - S(6)) / 2, FlatButton.Kind.Danger, DeleteSelectedZone, "Eliminar la zona (Supr). Ctrl+Z deshace."));
         _card.Controls.Add(row);
 
         _paramGrid = new PropertyGrid { Width = iw, Height = S(300), ToolbarVisible = false, HelpVisible = true, PropertySort = PropertySort.Alphabetical };
@@ -431,6 +460,128 @@ public sealed partial class MainForm
         _card.Controls.Add(_paramGrid);
         parent.Controls.Add(_card);
     }
+
+    /// <summary>Ajuste de la detección de pasta enseñando con pinceles, sin parámetros técnicos.</summary>
+    private void BuildPasteBox(int iw)
+    {
+        _pasteBox = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = new Padding(0, S(8), 0, 0) };
+        _pasteBox.Controls.Add(new Label { Text = "¿No detecta bien la pasta? Enséñale", AutoSize = true, Font = Theme.Bold, ForeColor = Theme.Text });
+        _pasteBox.Controls.Add(Para("Pinta un poco de pasta y un poco de lo que no es. Marca partes claras y oscuras de las dos " +
+                                    "(muy útil sobre el procesador u otro metal brillante).", iw, Theme.Small));
+        var brushes = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        int bw = (iw - S(4)) / 2;
+        _brushPaste = new ChoiceButton("✎ Esto es pasta") { Size = new System.Drawing.Size(bw, S(34)) };
+        _brushBack = new ChoiceButton("✎ Esto NO es pasta") { Size = new System.Drawing.Size(bw, S(34)), Margin = new Padding(0, S(2), 0, S(2)) };
+        _brushPaste.Click += (_, _) => ToggleBrush(CanvasTool.BrushPaste);
+        _brushBack.Click += (_, _) => ToggleBrush(CanvasTool.BrushBackground);
+        brushes.Controls.Add(_brushPaste);
+        brushes.Controls.Add(_brushBack);
+        _pasteBox.Controls.Add(brushes);
+        _brushInfo = Para("", iw, Theme.Small);
+        _pasteBox.Controls.Add(_brushInfo);
+        _pasteBox.Controls.Add(Btn("Borrar marcas", iw, FlatButton.Kind.Secondary, ClearMarks, "Vuelve a la detección automática en esta zona."));
+
+        _pasteBox.Controls.Add(new Label { Text = "Detectar:   menos pasta  ◄ ►  más pasta", AutoSize = true, ForeColor = Theme.Text, Margin = new Padding(0, S(6), 0, 0) });
+        _sensitivity = new TrackBar { Minimum = -50, Maximum = 50, TickFrequency = 10, SmallChange = 5, LargeChange = 10, Width = iw, BackColor = Theme.Window };
+        _sensitivity.ValueChanged += (_, _) =>
+        {
+            if (_updatingCard || _canvas.SelectedRoi?.Segmentation is not { } seg) return;
+            seg.Sensitivity = _sensitivity.Value;
+            _modelDirty = true;
+            ShowDetected();
+            QueueTeachRefresh();
+        };
+        // Un solo punto de deshacer por ajuste, no uno por cada valor intermedio.
+        _sensitivity.MouseUp += (_, _) => CommitSensitivity();
+        _sensitivity.KeyUp += (_, _) => CommitSensitivity();
+        _sensitivity.Leave += (_, _) => CommitSensitivity();
+        _pasteBox.Controls.Add(_sensitivity);
+        _card.Controls.Add(_pasteBox);
+    }
+
+    private void CommitSensitivity()
+    {
+        if (_canvas.SelectedRoi is not { Segmentation: { } seg } roi) return;
+        if (_committed.Rois.FirstOrDefault(r => r.Name == roi.Name)?.Segmentation?.Sensitivity != seg.Sensitivity) Commit();
+    }
+
+    private void UpdatePasteBox(Roi roi)
+    {
+        var seg = roi.Segmentation;
+        _pasteBox.Visible = seg is not null;
+        if (seg is null) return;
+        _sensitivity.Value = Math.Clamp(seg.Sensitivity, -50, 50);
+        int paste = seg.Marks.Count(m => m.IsPaste), back = seg.Marks.Count - paste;
+        _brushInfo.Text = (paste, back) switch
+        {
+            (0, 0) => "Sin marcas: detección automática.",
+            (0, _) => "Falta marcar algo de pasta.",
+            (_, 0) => "✔ Pasta marcada. Marca también lo que no es pasta: mejora mucho.",
+            _ => "✔ Aprendido de tus marcas."
+        };
+    }
+
+    private void ToggleBrush(CanvasTool tool)
+    {
+        if (_canvas.SelectedRoi?.Segmentation is null) return;
+        if (_canvas.Tool == tool) { StopBrush(); return; }
+        if (_pendingType is not null) CancelDrawing();
+        _canvas.Tool = tool;
+        _brushPaste.Checked = tool == CanvasTool.BrushPaste;
+        _brushBack.Checked = tool == CanvasTool.BrushBackground;
+        ShowDetected();
+        SetHint((tool == CanvasTool.BrushPaste ? "Pinta encima de la PASTA" : "Pinta encima de lo que NO es pasta") +
+                " dentro de la zona seleccionada. Acércate con la rueda para un trazo más fino.  Esc = terminar.");
+        _canvas.Focus();
+    }
+
+    private void StopBrush()
+    {
+        if (_canvas.Tool is not (CanvasTool.BrushPaste or CanvasTool.BrushBackground)) return;
+        _canvas.Tool = CanvasTool.Select;
+        _brushPaste.Checked = _brushBack.Checked = false;
+        UpdateHintForStep(2);
+    }
+
+    private bool _marksChanged;
+
+    private void OnMarkPainted(PointF p, float radius, bool isPaste)
+    {
+        if (_canvas.SelectedRoi is not { Segmentation: { } seg } roi) return;
+        if (!RoiGeometry.Contains(roi.Shape, roi.Points, p.X, p.Y)) { SetStatus($"Pinta dentro de la zona «{roi.Name}»."); return; }
+        // Repintar con el otro pincel corrige lo anterior.
+        seg.Marks.RemoveAll(m => m.IsPaste != isPaste && Math.Abs(m.X - p.X) < (m.Radius + radius) && Math.Abs(m.Y - p.Y) < (m.Radius + radius));
+        seg.Marks.Add(new PasteMark(p.X, p.Y, radius, isPaste));
+        _marksChanged = true;
+    }
+
+    private void OnMarksCompleted()
+    {
+        if (!_marksChanged) return;
+        _marksChanged = false;
+        Commit();
+    }
+
+    private void ClearMarks()
+    {
+        StopBrush();
+        if (_canvas.SelectedRoi?.Segmentation is not { Marks.Count: > 0 } seg) return;
+        seg.Marks.Clear();
+        Commit();
+        SetStatus("Marcas borradas (Ctrl+Z para recuperarlas).");
+    }
+
+    private void ShowDetected() { if (_showDetected is not null) _showDetected.Checked = true; }
+
+    private void LockAll(bool locked)
+    {
+        if (_recipe.Rois.All(r => r.Locked == locked)) return;
+        foreach (var r in _recipe.Rois) r.Locked = locked;
+        Commit();
+        SetStatus(locked ? "Todas las zonas bloqueadas, incluida la de alineación." : "Zonas desbloqueadas.");
+    }
+
+    private void WarnLocked() => SetStatus($"«{_canvas.SelectedRoi?.Name}» está bloqueada. Desmarca «Bloquear» en su tarjeta para cambiarla.");
 
     private void UpdateZoneCard()
     {
@@ -452,6 +603,8 @@ public sealed partial class MainForm
         _polarityCheck.Visible = roi.Params is ComponentParams;
         _polarityCheck.Checked = roi.Params is ComponentParams { CheckPolarity: true };
         _enabledCheck.Checked = roi.Enabled;
+        _lockCheck.Checked = roi.Locked;
+        UpdatePasteBox(roi);
         _paramGrid.SelectedObject = roi.Params;
         _updatingCard = false;
     }
@@ -501,7 +654,7 @@ public sealed partial class MainForm
         foreach (var w in model.Warnings.Where(w => !w.StartsWith("ROI '")))
             _teachList.Controls.Add(Para("⚠  " + w, cw, Theme.Base, Theme.Warn));
         if (model.Warnings.Count > 0)
-            _teachList.Controls.Add(Para("Sugerencia: para pasta, prueba otro «Channel» o «Polarity» en Opciones avanzadas de la zona y vuelve a probar.", cw, Theme.Small));
+            _teachList.Controls.Add(Para("Sugerencia: para pasta, usa los pinceles «Esto es pasta» / «Esto NO es pasta» de la zona, o prueba otro «Channel» o «Polarity» en Opciones avanzadas de la zona y vuelve a probar.", cw, Theme.Small));
         if (_showDetected is not null) _showDetected.Checked = true;
         UpdateCanvasImage();
         RefreshSteps();
@@ -512,6 +665,6 @@ public sealed partial class MainForm
     {
         bool show = _showDetected?.Checked == true;
         if (show && (_teachBitmap is null || _modelDirty)) EnsureModel(showErrors: false);
-        _canvas.Image = show && _teachBitmap is not null ? _teachBitmap : _goldenBitmap;
+        _canvas.Image = show && _teachBitmap is not null && !_modelDirty ? _teachBitmap : _goldenBitmap;
     }
 }

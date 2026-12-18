@@ -62,6 +62,74 @@ public static class Morphology
         return dst;
     }
 
+    private static readonly (int dx, int dy)[] Ring = { (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1) };
+
+    /// <summary>
+    /// Quita del esqueleto las ramitas más cortas que <paramref name="minLength"/> que salen de un cruce (in-place).
+    /// Las causan bultos del borde o metal pegado a la pasta y no forman parte del recorrido real.
+    /// </summary>
+    public static void PruneSpurs(Mat skeleton, double minLength)
+    {
+        int w = skeleton.Cols, h = skeleton.Rows, W = w + 2;
+        var img = new bool[W * (h + 2)];
+        for (int y = 0; y < h; y++)
+        {
+            var row = Row(skeleton, y);
+            for (int x = 0; x < w; x++) img[(y + 1) * W + x + 1] = row[x] != 0;
+        }
+        int Neighbours(int i) { int n = 0; foreach (var (dx, dy) in Ring) if (img[i + dy * W + dx]) n++; return n; }
+        int Crossings(int i)
+        {
+            int n = 0;
+            bool prev = img[i - W - 1];
+            foreach (var (dx, dy) in Ring) { bool cur = img[i + dy * W + dx]; if (cur && !prev) n++; prev = cur; }
+            return n;
+        }
+
+        for (int pass = 0; pass < 50; pass++)
+        {
+            var spurs = new List<(List<int> path, int junction)>();
+            for (int i = W; i < W * (h + 1); i++)
+            {
+                if (!img[i] || Crossings(i) != 1 || Neighbours(i) > 2) continue;
+                var path = new List<int> { i };
+                var seen = new HashSet<int> { i };
+                int cur = i, junction = -1;
+                while (path.Count <= minLength)
+                {
+                    int next = -1;
+                    // Primero vecinos directos, luego diagonales: evita saltarse píxeles en los escalones.
+                    for (int step = 0; step < 2 && next < 0; step++)
+                        for (int k = step; k < 8; k += 2)
+                        {
+                            int c = cur + Ring[k].dy * W + Ring[k].dx;
+                            if (img[c] && seen.Add(c)) { next = c; break; }
+                        }
+                    if (next < 0) break;
+                    if (Crossings(next) >= 3) { junction = next; break; }
+                    path.Add(next);
+                    cur = next;
+                }
+                if (junction >= 0) spurs.Add((path, junction));
+            }
+            if (spurs.Count == 0) break;
+            // Una rama por cruce y pasada, la más corta primero: así nunca se borra el recorrido principal.
+            var used = new HashSet<int>();
+            foreach (var (path, junction) in spurs.OrderBy(s => s.path.Count))
+            {
+                if (used.Any(u => Math.Abs(u % W - junction % W) <= 2 && Math.Abs(u / W - junction / W) <= 2)) continue;
+                used.Add(junction);
+                foreach (int p in path) img[p] = false;
+            }
+        }
+
+        for (int y = 0; y < h; y++)
+        {
+            var row = Row(skeleton, y);
+            for (int x = 0; x < w; x++) row[x] = img[(y + 1) * W + x + 1] ? (byte)255 : (byte)0;
+        }
+    }
+
     /// <summary>Elimina componentes conectados de área menor a minArea (in-place).</summary>
     public static void RemoveSmallBlobs(Mat binary, int minArea)
     {

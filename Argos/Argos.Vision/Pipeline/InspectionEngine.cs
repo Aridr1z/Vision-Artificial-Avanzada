@@ -25,7 +25,9 @@ public sealed class InspectionOutput : IDisposable
     public Mat? Overlay { get; set; }
     /// <summary>Escala del overlay respecto a la resolución completa.</summary>
     public double OverlayScale { get; set; } = 1;
-    public void Dispose() => Overlay?.Dispose();
+    /// <summary>Imagen alineada sin marcas, a resolución completa (solo con OverlayMode.Full).</summary>
+    public Mat? Aligned { get; set; }
+    public void Dispose() { Overlay?.Dispose(); Aligned?.Dispose(); }
 }
 
 /// <summary>
@@ -145,6 +147,7 @@ public sealed class InspectionEngine
                     var full = new Mat();
                     using (var m = mFull.ToMat())
                         Cv2.WarpAffine(testBgr, full, m, Golden.Size, InterpolationFlags.Linear, BorderTypes.Constant);
+                    output.Aligned = full.Clone();
                     OverlayRenderer.Draw(full, 1.0, Golden, output.Result);
                     output.Overlay = full;
                     output.OverlayScale = 1.0;

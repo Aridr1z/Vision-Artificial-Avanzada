@@ -38,10 +38,14 @@ public sealed class GoldenPhotometry : IDisposable
     /// <summary>Iluminación de baja frecuencia (float) a escala "tiny".</summary>
     public required Mat LowFreq { get; init; }
     public required Mat TinyMask { get; init; }
+    /// <summary>Zona (reducida) que representa la luz de la placa: sin las superficies reflejantes marcadas por el usuario.</summary>
+    public required Mat MaskSmall { get; init; }
+    /// <summary>Superficies reflejantes a escala tiny (255), o null: ahí la luz se deduce de los alrededores.</summary>
+    public Mat? TinyReflective { get; init; }
     /// <summary>Escala tiny respecto a la resolución completa.</summary>
     public double TinyScale { get; init; }
 
-    public void Dispose() { LowFreq.Dispose(); TinyMask.Dispose(); }
+    public void Dispose() { LowFreq.Dispose(); TinyMask.Dispose(); MaskSmall.Dispose(); TinyReflective?.Dispose(); }
 }
 
 /// <summary>
@@ -64,6 +68,8 @@ public sealed class GoldenModel : IDisposable
     public Mat BoardMaskSmall { get; }
     public KeyPoint[] KeyPoints { get; }
     public Mat Descriptors { get; }
+    /// <summary>Descriptores en palabras de 64 bits para el emparejador rápido.</summary>
+    public ulong[] PackedDescriptors { get; }
     public GoldenPhotometry Photometry { get; }
     public IReadOnlyList<GoldenRoi> Rois { get; }
     public IReadOnlyList<string> Warnings { get; }
@@ -73,6 +79,7 @@ public sealed class GoldenModel : IDisposable
     {
         Recipe = recipe; Image = image; SmallScale = smallScale; SmallBgr = smallBgr; SmallGray = smallGray;
         RegGray = regGray; BoardMaskSmall = boardMask; KeyPoints = kps; Descriptors = desc;
+        PackedDescriptors = Registration.HammingMatcher.Pack(desc);
         Photometry = photometry; Rois = rois; Warnings = warnings;
     }
 
@@ -104,7 +111,12 @@ public sealed class GoldenModel : IDisposable
         if (kps.Length < recipe.Registration.MinInliers * 2)
             warnings.Add($"La golden tiene pocos puntos característicos ({kps.Length}); el registro puede ser inestable.");
 
-        var photometry = BuildPhotometry(smallBgr, smallGray, boardMask, s);
+        // El brillo de un procesador metálico cambia con el ángulo, no con la luz: si contara en el histograma,
+        // la corrección de luz estropearía el resto de la placa.
+        using var reflective = new Mat(smallGray.Size(), MatType.CV_8UC1, Scalar.All(0));
+        foreach (var r in recipe.Rois.Where(r => r.IsInspectable && RoiGeometry.IsValid(r.Shape, r.Points) && HasBackgroundMarks(r)))
+            RoiGeometry.Draw(reflective, r.Shape, r.Points, 0, 0, s, Scalar.All(255), -1);
+        var photometry = BuildPhotometry(smallBgr, smallGray, boardMask, reflective, s);
 
         var rois = new List<GoldenRoi>();
         foreach (var roi in recipe.Rois.Where(r => r.IsInspectable))
@@ -137,7 +149,7 @@ public sealed class GoldenModel : IDisposable
             {
                 groi.Model = inspector.Teach(new RoiTeachContext
                 {
-                    Roi = roi, Crop = cropMat, Gray = gray, Mask = mask, InnerRect = inner
+                    Roi = roi, Crop = cropMat, Gray = gray, Mask = mask, InnerRect = inner, CropRect = crop
                 });
             }
             catch (Exception ex)
@@ -162,8 +174,16 @@ public sealed class GoldenModel : IDisposable
         return dst;
     }
 
-    private static GoldenPhotometry BuildPhotometry(Mat smallBgr, Mat smallGray, Mat boardMask, double s)
+    private static bool HasBackgroundMarks(Roi r) => r.Segmentation?.Marks.Any(m => !m.IsPaste) == true;
+
+
+    private static GoldenPhotometry BuildPhotometry(Mat smallBgr, Mat smallGray, Mat fullMask, Mat reflective, double s)
     {
+        var boardMask = fullMask.Clone();
+        boardMask.SetTo(Scalar.All(0), reflective);
+        // Si casi no queda placa fuera de esas zonas, es mejor usarlo todo.
+        bool exclude = Cv2.CountNonZero(reflective) > 0 && Cv2.CountNonZero(boardMask) > 0.2 * Cv2.CountNonZero(fullMask);
+        if (!exclude) fullMask.CopyTo(boardMask);
         var chHist = new double[3][];
         var chMean = new double[3];
         var chStd = new double[3];
@@ -181,8 +201,19 @@ public sealed class GoldenModel : IDisposable
 
         Cv2.MeanStdDev(smallGray, out var gm, out var gs, boardMask);
         var (lowFreq, tinyMask, tinyScaleRel) = LowFrequency(smallGray, boardMask);
+        Mat? tinyReflective = null;
+        if (exclude)
+        {
+            tinyReflective = new Mat();
+            Cv2.Resize(reflective, tinyReflective, lowFreq.Size(), 0, 0, InterpolationFlags.Area);
+            Cv2.Threshold(tinyReflective, tinyReflective, 1, 255, ThresholdTypes.Binary);
+            // El suavizado (sigma 3) reparte su brillo alrededor: ese borde tampoco es fiable.
+            Cv2.Dilate(tinyReflective, tinyReflective, null, iterations: 6);
+            tinyMask.SetTo(Scalar.All(0), tinyReflective);
+        }
         return new GoldenPhotometry
         {
+            MaskSmall = boardMask, TinyReflective = tinyReflective,
             ChannelHist = chHist, ChannelMean = chMean, ChannelStd = chStd,
             GrayHist = Normalize(PasteSegmenter.Histogram(smallGray, boardMask)),
             GrayMean = gm.Val0, GrayStd = gs.Val0,

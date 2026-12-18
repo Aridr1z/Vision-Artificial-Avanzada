@@ -1,9 +1,9 @@
-﻿using System.Drawing.Drawing2D;
+using System.Drawing.Drawing2D;
 using Argos.Vision.Models;
 
 namespace Argos.UI;
 
-public enum CanvasTool { Select, Rectangle, Circle, Ellipse, Triangle, Polygon }
+public enum CanvasTool { Select, Rectangle, Circle, Ellipse, Triangle, Polygon, BrushPaste, BrushBackground }
 
 /// <summary>
 /// Visor de imagen con zoom/pan y edición de ROIs.
@@ -15,10 +15,11 @@ public enum CanvasTool { Select, Rectangle, Circle, Ellipse, Triangle, Polygon }
 public sealed class ImageCanvas : Control
 {
     private Bitmap? _image;
+    private Size _imageSize;          // propio: el Bitmap puede haberse liberado cuando llega el siguiente
     private float _zoom = 1f;
     private PointF _pan;              // pantalla = imagen * zoom + pan
 
-    private enum DragMode { None, Pan, Create, Move, Vertex }
+    private enum DragMode { None, Pan, Create, Move, Vertex, Paint }
     private DragMode _drag;
     private Point _lastMouse;
     private PointF _dragStartImg;
@@ -40,8 +41,10 @@ public sealed class ImageCanvas : Control
         get => _image;
         set
         {
-            bool sizeChanged = _image is null || value is null || _image.Size != value.Size;
+            var size = value?.Size ?? Size.Empty;
+            bool sizeChanged = size != _imageSize;
             _image = value;
+            _imageSize = size;
             if (sizeChanged) FitToWindow(); else Invalidate();
         }
     }
@@ -73,6 +76,36 @@ public sealed class ImageCanvas : Control
     [System.ComponentModel.Browsable(false), System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public string EmptyText { get; set; } = "Abra una imagen para comenzar";
 
+    /// <summary>El usuario intentó mover o borrar una zona bloqueada.</summary>
+    public event EventHandler? LockedEditAttempted;
+    /// <summary>Pincelada sobre la imagen (coordenadas y radio en px de imagen; true = pasta).</summary>
+    public event Action<PointF, float, bool>? MarkPainted;
+    public event EventHandler? MarksCompleted;
+    /// <summary>Cambió el zoom o el desplazamiento (para sincronizar dos visores).</summary>
+    public event EventHandler? ViewChanged;
+
+    private const float BrushScreenRadius = 6f;
+    private PointF _lastMark;
+    private bool IsBrush => Tool is CanvasTool.BrushPaste or CanvasTool.BrushBackground;
+
+    /// <summary>Copia el zoom y el punto central de otro visor con una imagen del mismo tamaño.</summary>
+    public void CopyViewFrom(ImageCanvas other)
+    {
+        var c = other.ToImage(new Point(other.Width / 2, other.Height / 2));
+        _zoom = other._zoom;
+        _pan = new PointF(Width / 2f - c.X * _zoom, Height / 2f - c.Y * _zoom);
+        Invalidate();
+    }
+
+    private void OnViewChanged() { Invalidate(); ViewChanged?.Invoke(this, EventArgs.Empty); }
+
+    private void PaintMark(PointF ip)
+    {
+        _lastMark = ip;
+        MarkPainted?.Invoke(ip, BrushScreenRadius / _zoom, Tool == CanvasTool.BrushPaste);
+        Invalidate();
+    }
+
     public void ZoomBy(float factor)
     {
         if (_image is null) return;
@@ -80,7 +113,7 @@ public sealed class ImageCanvas : Control
         var before = ToImage(c);
         _zoom = Math.Clamp(_zoom * factor, 0.02f, 40f);
         _pan = new PointF(c.X - before.X * _zoom, c.Y - before.Y * _zoom);
-        Invalidate();
+        OnViewChanged();
     }
     public event EventHandler? DeleteRequested;
     public event Action<PointF>? MouseImageMove;
@@ -98,7 +131,7 @@ public sealed class ImageCanvas : Control
         if (_image is null || Width < 10 || Height < 10) { Invalidate(); return; }
         _zoom = Math.Min((Width - 20f) / _image.Width, (Height - 20f) / _image.Height);
         _pan = new PointF((Width - _image.Width * _zoom) / 2, (Height - _image.Height * _zoom) / 2);
-        Invalidate();
+        OnViewChanged();
     }
 
     private PointF ToImage(Point p) => new((p.X - _pan.X) / _zoom, (p.Y - _pan.Y) / _zoom);
@@ -139,7 +172,23 @@ public sealed class ImageCanvas : Control
             foreach (var roi in Rois)
                 DrawRoi(g, roi, ReferenceEquals(roi, SelectedRoi));
         }
+        if (IsBrush) DrawMarks(g);
         DrawPending(g);
+    }
+
+    private void DrawMarks(Graphics g)
+    {
+        using var paste = new SolidBrush(Color.FromArgb(150, 0, 200, 90));
+        using var back = new SolidBrush(Color.FromArgb(150, 230, 60, 40));
+        foreach (var m in SelectedRoi?.Segmentation?.Marks ?? Enumerable.Empty<PasteMark>())
+        {
+            var s = ToScreen(m.X, m.Y);
+            float r = m.Radius * _zoom;
+            g.FillEllipse(m.IsPaste ? paste : back, s.X - r, s.Y - r, 2 * r, 2 * r);
+        }
+        var c = ToScreen(_mouseImg.X, _mouseImg.Y);
+        using var pen = new Pen(Tool == CanvasTool.BrushPaste ? Color.Lime : Color.OrangeRed, 2);
+        g.DrawEllipse(pen, c.X - BrushScreenRadius, c.Y - BrushScreenRadius, 2 * BrushScreenRadius, 2 * BrushScreenRadius);
     }
 
     private void DrawRoi(Graphics g, Roi roi, bool selected)
@@ -155,7 +204,7 @@ public sealed class ImageCanvas : Control
         {
             using var fill = new SolidBrush(Color.FromArgb(40, color));
             g.FillPath(fill, path);
-            foreach (var p in roi.Points)
+            if (!roi.Locked) foreach (var p in roi.Points) // sin tiradores si está bloqueada
             {
                 var s = ToScreen(p);
                 g.FillRectangle(Brushes.White, s.X - 4, s.Y - 4, 8, 8);
@@ -211,7 +260,7 @@ public sealed class ImageCanvas : Control
         float factor = e.Delta > 0 ? 1.25f : 0.8f;
         _zoom = Math.Clamp(_zoom * factor, 0.02f, 40f);
         _pan = new PointF(e.X - before.X * _zoom, e.Y - before.Y * _zoom);
-        Invalidate();
+        OnViewChanged();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -227,10 +276,16 @@ public sealed class ImageCanvas : Control
         }
         if (e.Button != MouseButtons.Left) return;
 
+        if (IsBrush && AllowEditing)
+        {
+            _drag = DragMode.Paint;
+            PaintMark(ip);
+            return;
+        }
         if (!AllowEditing || Tool == CanvasTool.Select)
         {
             // ¿Vértice de la ROI seleccionada?
-            if (AllowEditing && SelectedRoi is not null)
+            if (AllowEditing && SelectedRoi is { Locked: false })
             {
                 for (int i = 0; i < SelectedRoi.Points.Count; i++)
                 {
@@ -244,7 +299,8 @@ public sealed class ImageCanvas : Control
             }
             var hit = HitTest(ip);
             Select(hit);
-            _drag = hit is not null && AllowEditing ? DragMode.Move : DragMode.Pan;
+            // Sobre una zona bloqueada, arrastrar mueve la vista en vez de la zona.
+            _drag = hit is { Locked: false } && AllowEditing ? DragMode.Move : DragMode.Pan;
             _dragStartImg = ip;
             return;
         }
@@ -279,6 +335,11 @@ public sealed class ImageCanvas : Control
         {
             case DragMode.Pan:
                 _pan = new PointF(_pan.X + e.X - _lastMouse.X, _pan.Y + e.Y - _lastMouse.Y);
+                OnViewChanged();
+                break;
+            case DragMode.Paint:
+                float step = BrushScreenRadius / _zoom * 0.7f;
+                if (Math.Abs(ip.X - _lastMark.X) + Math.Abs(ip.Y - _lastMark.Y) >= step) PaintMark(ip);
                 break;
             case DragMode.Move when SelectedRoi is not null:
                 if (ip == _dragStartImg) break;
@@ -294,7 +355,7 @@ public sealed class ImageCanvas : Control
                 break;
         }
         _lastMouse = e.Location;
-        if (_drag != DragMode.None || _pending.Count > 0) Invalidate();
+        if (_drag != DragMode.None || _pending.Count > 0 || IsBrush) Invalidate();
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -306,7 +367,9 @@ public sealed class ImageCanvas : Control
             _drag = DragMode.None;
             if (RoiGeometry.IsValid(shape, pts)) ShapeDrawn?.Invoke(shape, pts);
         }
+        bool painted = _drag == DragMode.Paint;
         _drag = DragMode.None;
+        if (painted) MarksCompleted?.Invoke(this, EventArgs.Empty);
         _vertexIndex = -1;
         if (_moved) { _moved = false; EditCompleted?.Invoke(this, EventArgs.Empty); }
         Invalidate();
@@ -344,13 +407,17 @@ public sealed class ImageCanvas : Control
             case Keys.Enter when Tool == CanvasTool.Polygon:
                 FinishPending(RoiShape.Polygon);
                 break;
+            case Keys.Delete or Keys.Left or Keys.Right or Keys.Up or Keys.Down when AllowEditing && SelectedRoi is { Locked: true }:
+                LockedEditAttempted?.Invoke(this, EventArgs.Empty);
+                e.Handled = true;
+                break;
             case Keys.Delete when AllowEditing && SelectedRoi is not null:
                 DeleteRequested?.Invoke(this, EventArgs.Empty);
                 break;
             case Keys.Left or Keys.Right or Keys.Up or Keys.Down when AllowEditing && SelectedRoi is not null:
-                float step = e.Shift ? 10 : 1;
-                SelectedRoi.Translate(e.KeyCode == Keys.Left ? -step : e.KeyCode == Keys.Right ? step : 0,
-                    e.KeyCode == Keys.Up ? -step : e.KeyCode == Keys.Down ? step : 0);
+                float nudge = e.Shift ? 10 : 1;
+                SelectedRoi.Translate(e.KeyCode == Keys.Left ? -nudge : e.KeyCode == Keys.Right ? nudge : 0,
+                    e.KeyCode == Keys.Up ? -nudge : e.KeyCode == Keys.Down ? nudge : 0);
                 RoiModified?.Invoke(this, EventArgs.Empty);
                 EditCompleted?.Invoke(this, EventArgs.Empty);
                 Invalidate();

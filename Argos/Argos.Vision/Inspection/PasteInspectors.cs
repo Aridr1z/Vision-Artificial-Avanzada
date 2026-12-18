@@ -7,7 +7,8 @@ namespace Argos.Vision.Inspection;
 /// <summary>Lo que se aprende de la pasta en la golden.</summary>
 public sealed class PasteModel : IDisposable, ITeachDiagnostics
 {
-    public required int Threshold { get; init; }
+    public required PasteSegmentation Segmentation { get; init; }
+    public int Threshold => Segmentation.Threshold;
     public required Mat PasteMask { get; init; }
     public int Area { get; init; }
     public Point2d Centroid { get; init; }
@@ -21,12 +22,6 @@ public sealed class PasteModel : IDisposable, ITeachDiagnostics
 
 internal static class PasteTeach
 {
-    public static int ResolveThreshold(SegmentationParams p, Mat crop, Mat mask)
-    {
-        if (p.ThresholdMode == ThresholdMode.Manual) return p.ManualThreshold;
-        using var ch = PasteSegmenter.ExtractChannel(crop, p.Channel);
-        return PasteSegmenter.OtsuMasked(ch, mask);
-    }
 
     public static Point2d Centroid(Mat bin)
     {
@@ -67,21 +62,23 @@ public sealed class PasteLineInspector : RoiInspectorBase<PasteLineParams, Paste
 
     protected override PasteModel TeachCore(RoiTeachContext ctx, PasteLineParams p)
     {
-        int thr = PasteTeach.ResolveThreshold(p.Segmentation, ctx.Crop, ctx.Mask);
-        var mask = PasteSegmenter.Segment(ctx.Crop, ctx.Mask, p.Segmentation, thr, null);
+        // Lo que se descarta por fino debe ser más fino que la línea más delgada que aún se acepta.
+        var seg = PasteSegmentation.Teach(p.Segmentation, ctx.Crop, ctx.Mask, ctx.CropRect, Math.Clamp(0.8 * p.MinWidthRatio, 0.2, 0.45));
+        var mask = seg.Segment(ctx.Crop, ctx.Mask, null);
         // Cierre previo para que el esqueleto no tenga agujeros/ramas espurias.
         using var closed = new Mat();
         using (var k = Morphology.Ellipse(5)) Cv2.MorphologyEx(mask, closed, MorphTypes.Close, k);
         var skel = Morphology.Thin(closed);
+        Morphology.PruneSpurs(skel, Math.Max(8, 1.5 * seg.PasteWidth));
         int len = Cv2.CountNonZero(skel);
         int area = Cv2.CountNonZero(mask);
         string? warn = null;
-        if (area == 0 || len < 5) warn = "no se detecta pasta en la golden: ajustar segmentación (canal/polaridad/umbral)";
+        if (area == 0 || len < 5) warn = "no se detecta pasta: márcala con el pincel «Esto es pasta»";
         double coverage = ctx.Mask.Empty() ? 0 : area / (double)Math.Max(1, Cv2.CountNonZero(ctx.Mask));
-        if (warn is null && coverage > 0.9) warn = $"la pasta ocupa {coverage:P0} de la ROI: dejar fondo alrededor o revisar segmentación";
+        if (warn is null && coverage > 0.9) warn = $"la pasta ocupa {coverage:P0} de la ROI: deja fondo alrededor o márcala con los pinceles";
         return new PasteModel
         {
-            Threshold = thr, PasteMask = mask, Area = area, Centroid = PasteTeach.Centroid(mask),
+            Segmentation = seg, PasteMask = mask, Area = area, Centroid = PasteTeach.Centroid(mask),
             Skeleton = skel, SkeletonLength = len,
             Segments = len > 0 ? Math.Max(1, PasteTeach.CountSegmentsOnPath(mask, skel, 5)) : 0,
             Warning = warn
@@ -94,7 +91,7 @@ public sealed class PasteLineInspector : RoiInspectorBase<PasteLineParams, Paste
         {
             r.Pass = false; r.Message = "Golden sin pasta detectada"; return;
         }
-        using var paste = PasteSegmenter.Segment(ctx.Crop, ctx.Mask, p.Segmentation, g.Threshold, ctx.GlareMask);
+        using var paste = g.Segmentation.Segment(ctx.Crop, ctx.Mask, ctx.GlareMask);
 
         // 1) Cobertura del recorrido golden con tolerancia.
         using var dil = new Mat();
@@ -185,23 +182,27 @@ public sealed class PasteDotInspector : RoiInspectorBase<PasteDotParams, PasteMo
 
     protected override PasteModel TeachCore(RoiTeachContext ctx, PasteDotParams p)
     {
-        int thr = PasteTeach.ResolveThreshold(p.Segmentation, ctx.Crop, ctx.Mask);
-        var mask = PasteSegmenter.Segment(ctx.Crop, ctx.Mask, p.Segmentation, thr, null);
+        var seg = PasteSegmentation.Teach(p.Segmentation, ctx.Crop, ctx.Mask, ctx.CropRect, 0.3);
+        var mask = seg.Segment(ctx.Crop, ctx.Mask, null);
         int area = Cv2.CountNonZero(mask);
         return new PasteModel
         {
-            Threshold = thr, PasteMask = mask, Area = area, Centroid = PasteTeach.Centroid(mask),
-            Warning = area == 0 ? "no se detecta pasta en la golden: ajustar segmentación" : null
+            Segmentation = seg, PasteMask = mask, Area = area, Centroid = PasteTeach.Centroid(mask),
+            Warning = area == 0 ? "no se detecta pasta: márcala con el pincel «Esto es pasta»" : null
         };
     }
 
     protected override void InspectCore(RoiInspectContext ctx, PasteDotParams p, PasteModel g, RoiResult r)
     {
-        using var paste = PasteSegmenter.Segment(ctx.Crop, ctx.Mask, p.Segmentation, g.Threshold, ctx.GlareMask);
+        using var paste = g.Segmentation.Segment(ctx.Crop, ctx.Mask, ctx.GlareMask);
         int area = Cv2.CountNonZero(paste);
         int roiArea = Math.Max(1, ctx.Golden.MaskArea);
-        double glare = Cv2.CountNonZero(ctx.GlareMask) / (double)roiArea;
-        double ratio = g.Area > 0 ? area / (double)g.Area : 0;
+        // Solo estorba el reflejo que cae donde debe haber pasta; el del metal de alrededor no oculta nada.
+        using var glareOnPaste = new Mat();
+        Cv2.BitwiseAnd(ctx.GlareMask, g.PasteMask, glareOnPaste);
+        int hidden = Cv2.CountNonZero(glareOnPaste);
+        double glare = g.Area > 0 ? hidden / (double)g.Area : 0;
+        double ratio = g.Area > 0 ? area / (double)Math.Max(1, g.Area - hidden) : 0;
         double fill = 100.0 * area / roiArea;
         var c = PasteTeach.Centroid(paste);
         double offset = area > 0 ? Math.Sqrt(Math.Pow(c.X - g.Centroid.X, 2) + Math.Pow(c.Y - g.Centroid.Y, 2)) : double.NaN;

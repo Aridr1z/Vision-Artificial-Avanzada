@@ -29,6 +29,12 @@ public sealed partial class MainForm : Form
     private bool _modelDirty = true;
     private bool _recipeDirty;
     private bool _inspectMode;
+    private bool _busy;                                   // hay una inspección en curso
+    private FlatButton _btnOpen = null!, _btnSave = null!;
+    private int _modelUses;                               // tareas en segundo plano que leen _model
+    private readonly List<GoldenModel> _retiredModels = new();
+    /// <summary>Repinta lo detectado un instante después del último cambio (no en cada clic).</summary>
+    private readonly System.Windows.Forms.Timer _teachTimer = new() { Interval = 300 };
 
     // ---------------- Deshacer / rehacer ----------------
     private readonly Stack<Recipe> _undo = new();
@@ -105,8 +111,10 @@ public sealed partial class MainForm : Form
 
         var rightHdr = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, S(11), S(12), 0), BackColor = Theme.Surface };
         var save = new FlatButton("Guardar receta") { Size = new System.Drawing.Size(S(120), S(30)) };
+        _btnSave = save;
         save.Click += (_, _) => SaveRecipe(false);
         var open = new FlatButton("Abrir receta…") { Size = new System.Drawing.Size(S(110), S(30)) };
+        _btnOpen = open;
         open.Click += (_, _) => OpenRecipe();
         _tips.SetToolTip(save, "Guardar (Ctrl+S)");
         _tips.SetToolTip(open, "Abrir una receta guardada (Ctrl+O)");
@@ -172,6 +180,7 @@ public sealed partial class MainForm : Form
         _canvas.MouseImageMove += p => _coords.Text = $"x={p.X:0}  y={p.Y:0}";
         _viewCanvas.MouseImageMove += p => _coords.Text = $"x={p.X:0}  y={p.Y:0}";
         KeyDown += OnFormKeyDown;
+        _teachTimer.Tick += (_, _) => { _teachTimer.Stop(); UpdateCanvasImage(); RefreshSteps(); };
         FormClosing += (_, e) =>
         {
             if (_batchCts is not null)
@@ -191,7 +200,9 @@ public sealed partial class MainForm : Form
         else if (e.Control && e.KeyCode == Keys.O) { OpenRecipe(); e.Handled = true; }
         else if (!inText && !_inspectMode && e.Control && e.KeyCode == Keys.Z) { Undo(); e.Handled = true; }
         else if (!inText && !_inspectMode && e.Control && e.KeyCode == Keys.Y) { Redo(); e.Handled = true; }
-        else if (_inspectMode && e.KeyCode == Keys.F5 && _batchCts is null) { _ = InspectSingleAsync(); e.Handled = true; }
+        else if (_inspectMode && e.KeyCode == Keys.F5 && !_busy) { _ = InspectSingleAsync(); e.Handled = true; }
+        else if (_inspectMode && !inText && !e.Control && e.KeyCode == Keys.M) { ToggleMarks(); e.Handled = true; }
+        else if (_inspectMode && !inText && !e.Control && e.KeyCode == Keys.C) { ToggleCompare(); e.Handled = true; }
     }
 
     /// <summary>Cambia entre configurar e inspeccionar. Para inspeccionar la receta debe estar lista.</summary>
@@ -253,22 +264,47 @@ public sealed partial class MainForm : Form
     {
         _goldenMat?.Dispose();
         _goldenMat = mat;
+        _modelDirty = true;
         var old = _goldenBitmap;
         _goldenBitmap = mat?.ToBitmap();
-        _teachBitmap?.Dispose();
-        _teachBitmap = null;
-        if (_showDetected is not null) _showDetected.Checked = false;
+        // Los visores cambian de imagen ANTES de liberar la anterior: un Bitmap liberado que sigue en
+        // pantalla hace fallar todo lo que venga después (era el motivo de no poder abrir otra receta).
         _canvas.Image = _goldenBitmap;
+        _goldenCanvas.Image = _goldenBitmap;
+        SetTeachBitmap(null);
+        if (_showDetected is not null) _showDetected.Checked = false;
         old?.Dispose();
-        _modelDirty = true;
+    }
+
+    private void SetTeachBitmap(Bitmap? bmp)
+    {
+        var old = _teachBitmap;
+        _teachBitmap = bmp;
+        if (old is null) return;
+        if (ReferenceEquals(_canvas.Image, old)) _canvas.Image = bmp ?? _goldenBitmap;
+        old.Dispose();
+    }
+
+    /// <summary>Marca el modelo como en uso por una tarea; no se libera hasta que todas terminan.</summary>
+    private IDisposable UseModel() { _modelUses++; return new ModelLease(this); }
+
+    private sealed class ModelLease(MainForm owner) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (--owner._modelUses > 0) return;
+            foreach (var m in owner._retiredModels) m.Dispose();
+            owner._retiredModels.Clear();
+        }
     }
 
     private void OpenRecipe()
     {
-        if (_batchCts is not null || !ConfirmDiscard()) return;
+        if (_busy) { Info("Hay una inspección en curso. Espera a que termine o pulsa «Detener»."); return; }
+        if (!ConfirmDiscard()) return;
         using var dlg = new OpenFileDialog { Filter = "Receta Argos (*.json)|*.json", Title = "Abrir receta" };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        LoadRecipe(dlg.FileName);
+        LoadRecipe(dlg.FileName, _inspectMode); // quien está inspeccionando sigue inspeccionando
     }
 
     /// <summary>Abre una receta (también desde la línea de comandos: Argos.exe receta.json [--inspeccion]).</summary>
@@ -283,6 +319,7 @@ public sealed partial class MainForm : Form
             _recipe = recipe;
             _recipePath = path;
             SetGolden(golden);
+            ClearResults(); // eran de la receta anterior
             BindRecipe();
             SetMode(startInspecting && golden is not null);
             if (!_inspectMode) ExpandStep(golden is null ? 0 : 2);
@@ -293,7 +330,7 @@ public sealed partial class MainForm : Form
 
     private bool SaveRecipe(bool saveAs)
     {
-        if (_batchCts is not null) return false;
+        if (_busy) return false;
         if (saveAs || _recipePath is null)
         {
             using var dlg = new SaveFileDialog { Filter = "Receta Argos (*.json)|*.json", FileName = SafeName(_recipe.Name) + ".json", Title = "Guardar receta" };
@@ -338,11 +375,10 @@ public sealed partial class MainForm : Form
         {
             Cursor = Cursors.WaitCursor;
             var model = GoldenModel.Build(_recipe, _goldenMat!, InspectorFactory.CreateDefault());
-            _model?.Dispose();
+            if (_model is not null) { if (_modelUses > 0) _retiredModels.Add(_model); else _model.Dispose(); }
             _model = model;
             _modelDirty = false;
-            _teachBitmap?.Dispose();
-            using (var teach = OverlayRenderer.DrawTeach(model)) _teachBitmap = teach.ToBitmap();
+            using (var teach = OverlayRenderer.DrawTeach(model)) SetTeachBitmap(teach.ToBitmap());
             return model;
         }
         catch (Exception ex)
@@ -373,6 +409,13 @@ public sealed partial class MainForm : Form
         _modelDirty = true;
         _recipeDirty = true;
         RefreshAll();
+        QueueTeachRefresh();
+    }
+
+    private void QueueTeachRefresh()
+    {
+        _teachTimer.Stop();
+        if (_showDetected?.Checked == true) _teachTimer.Start();
     }
 
     private void Undo()
@@ -403,6 +446,7 @@ public sealed partial class MainForm : Form
         _modelDirty = true;
         _recipeDirty = true;
         RefreshAll();
+        QueueTeachRefresh();
     }
 
     private void RefreshAll()
@@ -426,7 +470,7 @@ public sealed partial class MainForm : Form
         string.Concat(s.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
 
     private void SetStatus(string text) => _status.Text = text;
-    private void SetHint(string text) => _hint.Text = "💡  " + text;
+    private void SetHint(string text) => _hint.Text = "➤  " + text;
 
     private void Info(string text) => MessageBox.Show(this, text, "Argos", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
@@ -464,9 +508,10 @@ public sealed partial class MainForm : Form
     {
         if (disposing)
         {
-            _model?.Dispose(); _goldenMat?.Dispose();
-            _goldenBitmap?.Dispose(); _teachBitmap?.Dispose(); _inspectBitmap?.Dispose();
-            _drainTimer.Dispose(); _tips.Dispose();
+            if (_modelUses == 0) _model?.Dispose();
+            _goldenMat?.Dispose();
+            _goldenBitmap?.Dispose(); _teachBitmap?.Dispose(); _inspectBitmap?.Dispose(); _inspectClean?.Dispose();
+            _drainTimer.Dispose(); _teachTimer.Dispose(); _tips.Dispose();
         }
         base.Dispose(disposing);
     }

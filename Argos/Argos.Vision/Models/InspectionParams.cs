@@ -41,6 +41,9 @@ public enum ThresholdMode
     Manual
 }
 
+/// <summary>Pincelada circular del usuario (coordenadas de la golden).</summary>
+public readonly record struct PasteMark(float X, float Y, float Radius, bool IsPaste);
+
 /// <summary>Cómo separar la pasta del fondo dentro de la ROI.</summary>
 [TypeConverter(typeof(ExpandableObjectConverter))]
 public sealed class SegmentationParams
@@ -61,6 +64,19 @@ public sealed class SegmentationParams
 
     [Description("Manchas de pasta menores a esta área (px) se descartan como ruido.")]
     public int MinBlobArea { get; set; } = 15;
+
+    [Description("Compensar sombras: compara cada píxel con el fondo de su alrededor en lugar de usar un nivel fijo para toda la zona. No se usa con umbral Manual.")]
+    public bool CorrectShadows { get; set; } = true;
+
+    [Description("Descartar restos mucho más finos que la pasta (pistas o rebabas metálicas).")]
+    public bool IgnoreThinParts { get; set; } = true;
+
+    [Description("-50 a 50. Positivo = detecta más pasta; negativo = detecta menos.")]
+    public int Sensitivity { get; set; } = 0;
+
+    /// <summary>Marcas del usuario sobre la golden: qué es pasta y qué no. Si hay marcas de pasta, mandan sobre el umbral.</summary>
+    [Browsable(false)]
+    public List<PasteMark> Marks { get; set; } = new();
 
     public override string ToString() => $"{Channel}, {Polarity}, {ThresholdMode}";
 }
@@ -138,7 +154,7 @@ public sealed class PasteDotParams : InspectionParams
     [Description("Desplazamiento máximo del centro de la pasta respecto a la golden (px). 0 = no se usa.")]
     public double MaxCentroidOffsetPx { get; set; } = 0;
 
-    [Description("Fracción máxima de la ROI tapada por reflejos.")]
+    [Description("Fracción máxima de la pasta golden tapada por reflejos.")]
     public double MaxUnknownFraction { get; set; } = 0.15;
 
     public override string ToString() => $"Área {MinAreaRatio:P0}-{MaxAreaRatio:P0} golden";

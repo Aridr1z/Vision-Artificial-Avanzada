@@ -63,7 +63,7 @@ public static class PhotometricNormalizer
         var rep = corr.Report;
 
         using var mask = new Mat();
-        Cv2.BitwiseAnd(golden.BoardMaskSmall, validMaskSmall, mask);
+        Cv2.BitwiseAnd(gp.MaskSmall, validMaskSmall, mask);
         int maskCount = Math.Max(1, Cv2.CountNonZero(mask));
 
         using var gray = new Mat();
@@ -104,6 +104,7 @@ public static class PhotometricNormalizer
                     rep.NonUniformity = mean.Val0 > 0 ? sd.Val0 / mean.Val0 : 0;
                     if (s.AutoFlatField && rep.NonUniformity > s.FlatFieldTrigger)
                     {
+                        if (gp.TinyReflective is not null) FillFromSurroundings(ratio, tinyMask, gp.TinyReflective, mean.Val0);
                         var gain = new Mat();
                         ratio.ConvertTo(gain, MatType.CV_32F, 1.0 / mean.Val0); // el nivel global lo corrige la LUT
                         Cv2.Min(gain, 2.0, gain);
@@ -165,6 +166,23 @@ public static class PhotometricNormalizer
         finally { foreach (var c in ch) c.Dispose(); }
 
         return corr;
+    }
+
+    /// <summary>Sustituye la iluminación bajo una superficie reflejante por la de la placa que la rodea.</summary>
+    private static void FillFromSurroundings(Mat ratio, Mat trusted, Mat reflective, double fallback)
+    {
+        using var w = new Mat();
+        trusted.ConvertTo(w, MatType.CV_32F, 1 / 255.0);
+        using var sum = new Mat();
+        Cv2.Multiply(ratio, w, sum);
+        var size = new Size(0, 0);
+        Cv2.GaussianBlur(sum, sum, size, 6);
+        Cv2.GaussianBlur(w, w, size, 6);
+        // Lejos de datos fiables tiende al valor medio en vez de dispararse.
+        Cv2.ScaleAdd(new Mat(w.Size(), MatType.CV_32F, Scalar.All(fallback)), 1e-3, sum, sum);
+        Cv2.Add(w, Scalar.All(1e-3), w);
+        Cv2.Divide(sum, w, sum);
+        sum.CopyTo(ratio, reflective);
     }
 
     private static Mat GainOffsetLut(Mat[] ch, Mat mask, GoldenPhotometry gp)

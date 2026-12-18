@@ -33,6 +33,14 @@ public sealed partial class MainForm
     private Label _lastCsv = null!;
     private readonly DataGridView _grid = new();
     private Label _gridTitle = null!;
+    private readonly ImageCanvas _goldenCanvas = new() { Dock = DockStyle.Fill, AllowEditing = false, BackColor = Theme.CanvasBack, EmptyText = "Sin golden" };
+    private ChoiceButton _btnMarks = null!, _btnCompare = null!;
+    private TableLayoutPanel _compareTable = null!;
+    private Control _goldenSide = null!;
+    private Label _viewTitle = null!;
+    private Bitmap? _inspectClean;   // alineada, sin marcas
+    private bool _syncingViews;
+    private InspectionResult? _shownResult; // a qué resultado corresponde la imagen en pantalla
 
     private void BuildInspectPanel()
     {
@@ -63,8 +71,8 @@ public sealed partial class MainForm
         f.Controls.Add(Section("Revisar placas", W));
         _btnOne = Btn("▶  Revisar una imagen…   (F5)", W, FlatButton.Kind.Primary, () => _ = InspectSingleAsync(), "Elige una foto y verás el resultado al instante.");
         _btnOne.Height = S(42);
-        _btnFolder = Btn("📁  Revisar una carpeta completa…", W, FlatButton.Kind.Secondary, () => _ = BatchFromFolderAsync(), "Revisa todas las imágenes de una carpeta (incluye subcarpetas).");
-        _btnFiles = Btn("🗂  Elegir varias imágenes…", W, FlatButton.Kind.Secondary, () => _ = BatchFromFilesAsync());
+        _btnFolder = Btn("Revisar una carpeta completa…", W, FlatButton.Kind.Secondary, () => _ = BatchFromFolderAsync(), "Revisa todas las imágenes de una carpeta (incluye subcarpetas).");
+        _btnFiles = Btn("Elegir varias imágenes…", W, FlatButton.Kind.Secondary, () => _ = BatchFromFilesAsync());
         _btnStop = Btn("■  Detener", W, FlatButton.Kind.Danger, () => _batchCts?.Cancel(), "Detiene la revisión en curso. Lo ya revisado se conserva.");
         _btnStop.Enabled = false;
         f.Controls.AddRange(new Control[] { _btnOne, _btnFolder, _btnFiles, _btnStop });
@@ -93,15 +101,15 @@ public sealed partial class MainForm
         _outLabel = Para("", W, Theme.Small);
         opts.Controls.Add(_outLabel);
         var wRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
-        wRow.Controls.Add(new Label { Text = "Núcleos del procesador a usar:", AutoSize = true, Margin = new Padding(0, S(4), S(6), 0) });
-        _workers = new NumericUpDown { Minimum = 1, Maximum = Environment.ProcessorCount, Value = Math.Max(1, Environment.ProcessorCount - 1), Width = S(60) };
+        wRow.Controls.Add(new Label { Text = "Hilos del procesador a usar:", AutoSize = true, Margin = new Padding(0, S(4), S(6), 0) });
+        _workers = new NumericUpDown { Minimum = 1, Maximum = Environment.ProcessorCount, Value = Environment.ProcessorCount, Width = S(60) };
         wRow.Controls.Add(_workers);
         opts.Controls.Add(wRow);
-        opts.Controls.Add(Para("Más núcleos = más rápido. Deja uno libre para que la computadora siga respondiendo.", W, Theme.Small));
+        opts.Controls.Add(Para("Por defecto usa todos. Trabajan con prioridad baja para que la computadora siga respondiendo.", W, Theme.Small));
         f.Controls.Add(AdvancedToggle("Opciones", opts));
         f.Controls.Add(opts);
 
-        f.Controls.Add(Btn("📂  Abrir carpeta de resultados", W, FlatButton.Kind.Secondary, OpenOutputFolder));
+        f.Controls.Add(Btn("Abrir carpeta de resultados", W, FlatButton.Kind.Secondary, OpenOutputFolder));
         _lastCsv = Para("", W, Theme.Small);
         f.Controls.Add(_lastCsv);
 
@@ -120,8 +128,9 @@ public sealed partial class MainForm
     {
         var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, BackColor = Theme.Border, SplitterWidth = 4, FixedPanel = FixedPanel.Panel2 };
         var top = new Panel { Dock = DockStyle.Fill };
-        top.Controls.Add(_viewCanvas);
+        top.Controls.Add(BuildCompareArea());
         top.Controls.Add(BuildZoomBar(_viewCanvas));
+        top.Controls.Add(BuildViewBar());
         split.Panel1.Controls.Add(top);
 
         var bottom = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Surface };
@@ -135,7 +144,7 @@ public sealed partial class MainForm
         bar.Controls.Add(all);
         bar.Controls.Add(fails);
         var clear = new FlatButton("Limpiar historial") { Size = new System.Drawing.Size(S(130), S(28)), Margin = new Padding(S(16), S(2), 0, 0) };
-        clear.Click += (_, _) => { if (_batchCts is null) { _results.Clear(); SetFilter(_onlyFails); UpdateStats(); ShowVerdict(null); } };
+        clear.Click += (_, _) => { if (!_busy) ClearResults(); };
         bar.Controls.Add(clear);
         ConfigureGrid();
         bottom.Controls.Add(_grid);
@@ -150,6 +159,88 @@ public sealed partial class MainForm
             sized = true;
             split.SplitterDistance = split.Height - S(230);
         };
+    }
+
+    /// <summary>Barra "cómo ver la imagen": con o sin marcas, y al lado de la golden.</summary>
+    private Control BuildViewBar()
+    {
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = S(38), Padding = new Padding(S(8), S(3), 0, 0), WrapContents = false, BackColor = Theme.Surface };
+        bar.Controls.Add(new Label { Text = "Ver:", AutoSize = true, Font = Theme.Bold, Margin = new Padding(0, S(6), S(8), 0) });
+        _btnMarks = new ChoiceButton("Contornos y marcas") { Size = new System.Drawing.Size(S(160), S(28)), Checked = true };
+        _btnMarks.Click += (_, _) => ToggleMarks();
+        _tips.SetToolTip(_btnMarks, "Muestra u oculta los contornos para ver la foto limpia (tecla M).");
+        _btnCompare = new ChoiceButton("Comparar con la golden") { Size = new System.Drawing.Size(S(180), S(28)) };
+        _btnCompare.Click += (_, _) => ToggleCompare();
+        _tips.SetToolTip(_btnCompare, "Pone la golden al lado; el zoom y el movimiento van sincronizados (tecla C).");
+        bar.Controls.Add(_btnMarks);
+        bar.Controls.Add(_btnCompare);
+        return bar;
+    }
+
+    private Control BuildCompareArea()
+    {
+        Label Title(string text) => new() { Text = text, Dock = DockStyle.Top, Height = S(24), Font = Theme.Bold, ForeColor = Theme.Text, BackColor = Theme.Window, TextAlign = ContentAlignment.MiddleCenter };
+        _goldenSide = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, S(3), 0), Visible = false };
+        _goldenSide.Controls.Add(_goldenCanvas);
+        _goldenSide.Controls.Add(Title("GOLDEN (referencia)"));
+        var right = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        _viewTitle = Title("IMAGEN ANALIZADA");
+        _viewTitle.Visible = false;
+        right.Controls.Add(_viewCanvas);
+        right.Controls.Add(_viewTitle);
+        _compareTable = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Theme.Border };
+        _compareTable.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
+        _compareTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _compareTable.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        _compareTable.Controls.Add(_goldenSide, 0, 0);
+        _compareTable.Controls.Add(right, 1, 0);
+        _viewCanvas.ViewChanged += (_, _) => SyncViews(_viewCanvas, _goldenCanvas);
+        _goldenCanvas.ViewChanged += (_, _) => SyncViews(_goldenCanvas, _viewCanvas);
+        _goldenCanvas.MouseImageMove += p => _coords.Text = $"x={p.X:0}  y={p.Y:0}";
+        return _compareTable;
+    }
+
+    private void SyncViews(ImageCanvas from, ImageCanvas to)
+    {
+        // La imagen analizada se muestra alineada a la golden: el mismo punto tiene las mismas coordenadas.
+        if (_syncingViews || !_btnCompare.Checked || from.Image is null || to.Image is null) return;
+        _syncingViews = true;
+        try { to.CopyViewFrom(from); }
+        finally { _syncingViews = false; }
+    }
+
+    private void ToggleMarks()
+    {
+        _btnMarks.Checked = !_btnMarks.Checked;
+        ApplyInspectImage();
+    }
+
+    private void ToggleCompare()
+    {
+        bool on = !_btnCompare.Checked;
+        _btnCompare.Checked = on;
+        _compareTable.SuspendLayout();
+        _goldenSide.Visible = _viewTitle.Visible = on;
+        _compareTable.ColumnStyles[0] = on ? new ColumnStyle(SizeType.Percent, 50) : new ColumnStyle(SizeType.Absolute, 0);
+        _compareTable.ColumnStyles[1] = new ColumnStyle(SizeType.Percent, on ? 50 : 100);
+        _compareTable.ResumeLayout(true);
+        if (_viewCanvas.Image is not null) _viewCanvas.FitToWindow(); else _goldenCanvas.FitToWindow();
+    }
+
+    private void ApplyInspectImage() =>
+        _viewCanvas.Image = _btnMarks.Checked ? _inspectBitmap : _inspectClean ?? _inspectBitmap;
+
+    private void ClearResults()
+    {
+        _shownResult = null;
+        _viewRequest++; // descarta la imagen que aún se esté preparando
+        _results.Clear();
+        SetFilter(_onlyFails);
+        UpdateStats();
+        ShowVerdict(null);
+        ShowBitmap(null, null);
+        _progress.Value = 0;
+        _progressText.Text = "";
     }
 
     private void ConfigureGrid()
@@ -200,11 +291,15 @@ public sealed partial class MainForm
             e.CellStyle.ForeColor = st == InspectionStatus.Pass ? Theme.Pass : Theme.Fail;
             e.CellStyle.Font = Theme.Bold;
         };
-        _grid.SelectionChanged += async (_, _) =>
-        {
-            if (_grid.CurrentRow is { } row && row.Index < _viewIdx.Count)
-                await ShowResultAsync(_results[_viewIdx[row.Index]]);
-        };
+        // SelectionChanged puede llegar cuando CurrentRow aún es la fila anterior: se lee después, ya asentado.
+        _grid.SelectionChanged += (_, _) => { if (IsHandleCreated) BeginInvoke(ShowCurrentRow); };
+    }
+
+    private async void ShowCurrentRow()
+    {
+        if (_grid.CurrentRow is not { } row || row.Index >= _viewIdx.Count) return;
+        var result = _results[_viewIdx[row.Index]];
+        if (!ReferenceEquals(result, _shownResult)) await ShowResultAsync(result);
     }
 
     private static string StatusText(InspectionStatus s) => s switch
@@ -228,21 +323,26 @@ public sealed partial class MainForm
     private async Task InspectSingleAsync()
     {
         var model = EnsureModel(showErrors: true);
-        if (model is null || _batchCts is not null) return;
+        if (model is null || _busy) return;
         using var dlg = new OpenFileDialog { Filter = ImageFilter(), Title = "Elige la imagen de la placa a revisar" };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
         SetBusy(true, batch: false);
+        using var lease = UseModel();
         try
         {
             var engine = new InspectionEngine(model);
-            var (result, bmp) = await Task.Run(() =>
+            _viewRequest++;
+            var (result, bmp, clean) = await Task.Run(() =>
             {
                 using var img = ImageIO.Read(dlg.FileName);
                 using var output = engine.Inspect(img, dlg.FileName, OverlayMode.Full);
-                return (output.Result, output.Overlay?.ToBitmap());
+                return (output.Result, output.Overlay?.ToBitmap(), output.Aligned?.ToBitmap());
             });
+            _shownResult = result;
             AddResult(result);
-            ShowBitmap(bmp);
+            if (_viewIdx.Count > 0 && ReferenceEquals(_results[_viewIdx[^1]], result))
+                _grid.CurrentCell = _grid.Rows[_viewIdx.Count - 1].Cells[0]; // la fila marcada es la que se ve
+            ShowBitmap(bmp, clean);
             ShowVerdict(result);
             SetStatus($"{result.FileName}: {StatusText(result.Status)} en {result.ElapsedMs:0} ms");
         }
@@ -270,13 +370,11 @@ public sealed partial class MainForm
     private async Task RunBatchAsync(IReadOnlyList<string> files)
     {
         var model = EnsureModel(showErrors: true);
-        if (model is null || _batchCts is not null) return;
+        if (model is null || _busy) return;
         if (_results.Count > 0 && MessageBox.Show(this, $"Se van a revisar {files.Count} imágenes.\nEl historial actual se limpiará. ¿Continuar?",
                 "Argos", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
 
-        _results.Clear();
-        SetFilter(_onlyFails);
-        UpdateStats();
+        ClearResults();
         _progress.Maximum = files.Count;
         _progress.Value = 0;
 
@@ -290,6 +388,7 @@ public sealed partial class MainForm
         _liveResults = batch.Results;
         _batchCts = new CancellationTokenSource();
         SetBusy(true, batch: true);
+        using var lease = UseModel();
         _drainTimer.Start();
         var progress = new Progress<BatchProgress>(p =>
         {
@@ -319,6 +418,7 @@ public sealed partial class MainForm
             _batchCts = null;
             _liveResults = null;
             SetBusy(false, batch: true);
+            SetStatus("Elige una fila del historial para ver la imagen.");
         }
     }
 
@@ -404,32 +504,38 @@ public sealed partial class MainForm
     {
         ShowVerdict(result);
         if (_batchCts is not null || _model is null || _modelDirty) return; // no re-procesar durante el lote
-        int request = Interlocked.Increment(ref _viewRequest);
+        int request = ++_viewRequest;
+        _shownResult = result;
         var engine = new InspectionEngine(_model);
+        using var lease = UseModel();
         try
         {
-            var bmp = await Task.Run(() =>
+            var (bmp, clean) = await Task.Run<(Bitmap?, Bitmap?)>(() =>
             {
-                if (!File.Exists(result.FilePath)) return null;
+                if (!File.Exists(result.FilePath)) return (null, null);
                 using var img = ImageIO.Read(result.FilePath);
                 using var output = engine.Inspect(img, result.FilePath, OverlayMode.Full);
-                return output.Overlay?.ToBitmap();
+                return (output.Overlay?.ToBitmap(), output.Aligned?.ToBitmap());
             });
-            if (request == _viewRequest) ShowBitmap(bmp); else bmp?.Dispose();
+            if (request == _viewRequest) ShowBitmap(bmp, clean); else { bmp?.Dispose(); clean?.Dispose(); }
         }
         catch (Exception ex) { SetStatus("No se pudo mostrar la imagen: " + ex.Message); }
     }
 
-    private void ShowBitmap(Bitmap? bmp)
+    private void ShowBitmap(Bitmap? marked, Bitmap? clean)
     {
-        var old = _inspectBitmap;
-        _inspectBitmap = bmp;
-        _viewCanvas.Image = bmp;
-        old?.Dispose();
+        var (oldMarked, oldClean) = (_inspectBitmap, _inspectClean);
+        _inspectBitmap = marked;
+        _inspectClean = clean;
+        ApplyInspectImage();
+        oldMarked?.Dispose();
+        oldClean?.Dispose();
     }
 
     private void SetBusy(bool busy, bool batch)
     {
+        _busy = busy;
+        _btnOpen.Enabled = _btnSave.Enabled = !busy;
         _btnOne.Enabled = _btnFolder.Enabled = _btnFiles.Enabled = !busy;
         _btnStop.Enabled = busy && batch;
         _modeSetup.Enabled = !busy;

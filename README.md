@@ -11,7 +11,7 @@ y para lotes de miles de imágenes, con una interfaz guiada por pasos para usuar
 - Abrir `Argos/Argos.slnx` en Visual Studio y ejecutar el proyecto `Argos`, o desde consola:
 
 ```
-dotnet run --project Argos/Argos
+dotnet run -c Release --project Argos/Argos
 ```
 
 ## Proyectos
@@ -34,9 +34,15 @@ dotnet run --project Argos/Argos
    - `Anomaly`: diferencias contra la golden con tolerancia de posición (mín/máx local). Detecta faltantes,
      objetos extraños, daños o puentes sin programar cada caso.
    - `Color`: color medio en CIELAB comparado con la golden (ΔE): LED equivocado, cable, componente cambiado.
-   - "Probar con la golden" + "Mostrar lo que se detecta" muestra qué pasta detecta cada zona, para ajustar canal/polaridad/umbral.
+   - "Probar con la golden" + "Mostrar lo que se detecta" muestra qué pasta detecta cada zona; se actualiza con cada ajuste.
+   - **Detección de pasta** (`PasteSegmentation`): umbral sobre el contraste local en escala logarítmica (las sombras se
+     cancelan), 3 clases para que el metal brillante no desplace el umbral, descarte de restos mucho más finos que la pasta
+     y poda de ramitas del eje. Si no basta (p. ej. pasta sobre un procesador reflejante), se enseña con los pinceles
+     **"Esto es pasta" / "Esto NO es pasta"**: un clasificador por prototipos (color Lab + textura) aprende de las marcas,
+     y esa zona deja de influir en la corrección de luz de la placa.
+   - Cada zona, incluida la de alineación, se puede **bloquear** para no moverla ni borrarla por accidente.
 2. **Inspección** de cada imagen:
-   1. Registro (IR): ORB + RANSAC (rotación + traslación + escala). Si falla, correlación de fase + ECC. Fuera de límites = FAIL.
+   1. Registro (IR): ORB + RANSAC (rotación + traslación + escala), con emparejador propio por POPCNT. Si falla, correlación de fase + ECC. Fuera de límites = FAIL.
    2. Análisis de histograma frente a la golden: el histograma decide la corrección (ninguna, ganancia+offset o
       ecualización a la golden), si aplicar flat-field por iluminación no uniforme, y enmascara los reflejos saturados.
    3. Cada ROI se recorta **ya alineada** (solo se interpola el recorte, no la imagen completa) y se inspecciona solo ahí.
@@ -58,22 +64,28 @@ Pensada para usuarios no técnicos. Metodología:
 - **Control y libertad** (heurísticas de Nielsen): deshacer/rehacer (Ctrl+Z / Ctrl+Y), Esc cancela el dibujo,
   confirmación antes de perder cambios.
 - Modo **Inspeccionar**: veredicto grande (✔ OK / ✖ DEFECTO), contadores, % OK, progreso con tiempo restante,
-  detalle por zona e historial filtrable ("solo con defecto").
+  detalle por zona e historial filtrable ("solo con defecto"). La imagen se puede ver con o sin contornos (tecla M) y
+  al lado de la golden con zoom sincronizado (tecla C).
 
 Línea de comandos: `Argos.exe receta.json [--inspeccion]` abre la receta (con `--inspeccion`, directamente en modo
 inspección: acceso directo para operadores).
 
 ## Concurrencia (lote)
 
-Productor-consumidor en 3 etapas con `BlockingCollection` acotadas: cargadores (disco + decodificación) → N inspectores
-→ un escritor (CSV + imágenes NG). La capacidad acotada mantiene la RAM estable; OpenCV se fija a 1 hilo interno
-para paralelizar por imagen sin sobre-suscripción. La UI recibe los resultados por una `ConcurrentQueue`.
+Productor-consumidor en 3 etapas con `BlockingCollection` acotadas: lectores (solo disco) → N trabajadores (decodificar +
+inspeccionar) → un escritor (CSV + imágenes NG). En cola solo esperan archivos comprimidos (búferes de `ArrayPool`), así
+la RAM se mantiene baja; OpenCV se fija a 1 hilo interno para paralelizar por imagen sin sobre-suscripción. Por defecto se
+usan todos los hilos del procesador con prioridad baja, para no congelar la interfaz. La UI recibe los resultados por una
+`ConcurrentQueue`. Para medir o producir, usar la compilación **Release** (`-c Release`).
 
 Patrones: Strategy (inspectores, registradores), Factory (`InspectorFactory`), Template Method (`RoiInspectorBase`),
 Chain of Responsibility (`RegistrationChain`), Producer-Consumer (`BatchProcessor`), modelo golden inmutable compartido.
 
 ## Prueba sintética
 
+La parte `pasta` comprueba los casos difíciles (sombra, restos metálicos, procesador reflejante) contra una máscara
+real conocida.
+
 ```
-dotnet run --project Argos/Argos.SelfTest -- <carpeta_salida> 200
+dotnet run -c Release --project Argos/Argos.SelfTest -- <carpeta_salida> 200 [todo|placa|pasta|lote]
 ```

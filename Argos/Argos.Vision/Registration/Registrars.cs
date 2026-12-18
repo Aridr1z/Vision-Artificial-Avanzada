@@ -39,16 +39,38 @@ public sealed class FeatureRegistrar : IImageRegistrar
             return null;
         }
 
-        using var matcher = new BFMatcher(NormTypes.Hamming);
-        var knn = matcher.KnnMatch(desc, golden.Descriptors, 2);
+        // Primero solo los puntos mejores (suele bastar); si la placa es difícil, se usan todos.
+        var query = HammingMatcher.Pack(desc);
+        var order = HammingMatcher.SpreadOrder(kps, testReg.Size(), FastQueries);
         var src = new List<Point2f>();
         var dst = new List<Point2f>();
-        foreach (var m in knn)
+        int fast = Math.Min(FastQueries, order.Length);
+        AddMatches(0, fast);
+        var cand = Estimate(src, dst, s, out message);
+        bool solid = cand is { } c && c.Inliers >= Math.Max(80, 3 * s.MinInliers) && c.Quality >= 0.5;
+        if (!solid && fast < order.Length)
         {
-            if (m.Length < 2 || m[0].Distance >= 0.75f * m[1].Distance) continue;
-            src.Add(kps[m[0].QueryIdx].Pt);
-            dst.Add(golden.KeyPoints[m[0].TrainIdx].Pt);
+            AddMatches(fast, order.Length);
+            cand = Estimate(src, dst, s, out message);
         }
+        return cand;
+
+        void AddMatches(int from, int to)
+        {
+            for (int i = from; i < to; i++)
+            {
+                int t = HammingMatcher.Match(query, order[i], golden.PackedDescriptors, 0.75f);
+                if (t < 0) continue;
+                src.Add(kps[order[i]].Pt);
+                dst.Add(golden.KeyPoints[t].Pt);
+            }
+        }
+    }
+
+    private const int FastQueries = 900;
+
+    private RegistrationCandidate? Estimate(List<Point2f> src, List<Point2f> dst, RegistrationSettings s, out string message)
+    {
         if (src.Count < s.MinInliers)
         {
             message = $"pocas correspondencias ({src.Count})";

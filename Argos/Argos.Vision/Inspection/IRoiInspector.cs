@@ -15,6 +15,8 @@ public sealed class RoiTeachContext
     public required Mat Mask { get; init; }
     /// <summary>Caja de la ROI dentro del recorte (sin margen).</summary>
     public required Rect InnerRect { get; init; }
+    /// <summary>Posición del recorte en la golden (para ubicar las marcas del usuario).</summary>
+    public required Rect CropRect { get; init; }
 }
 
 /// <summary>Datos de la imagen inspeccionada, ya alineada y normalizada, para una ROI.</summary>

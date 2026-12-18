@@ -1,13 +1,20 @@
-﻿using Argos.SelfTest;
+using Argos.SelfTest;
 using Argos.Vision.Imaging;
 using Argos.Vision.Inspection;
 using Argos.Vision.Models;
 using Argos.Vision.Pipeline;
 
-// Uso: Argos.SelfTest <carpeta_salida> [n_lote]
+// Uso: Argos.SelfTest <carpeta_salida> [n_lote] [todo|placa|pasta|lote]
+// Las partes son independientes: se pueden lanzar a la vez (cada una con su carpeta). El lote mide velocidad: solo.
 var outDir = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "argos_selftest");
 int batchCount = args.Length > 1 ? int.Parse(args[1]) : 200;
+string part = args.Length > 2 ? args[2] : "todo";
 Directory.CreateDirectory(outDir);
+
+bool pasteOk = true;
+if (part is "todo" or "pasta") pasteOk = PasteChecks.Run(Path.Combine(outDir, "pasta"));
+if (part == "pasta") return pasteOk ? 0 : 1;
+
 var imgDir = Path.Combine(outDir, "imagenes");
 Directory.CreateDirectory(imgDir);
 
@@ -66,6 +73,8 @@ foreach (var v in variants)
 }
 Console.WriteLine($"\nPrecisión: {ok}/{variants.Count}");
 
+if (part == "placa") return ok == variants.Count ? 0 : 1;
+
 // --- Rendimiento del lote concurrente ---
 var files = Enumerable.Range(0, batchCount)
     .Select(i => Path.Combine(imgDir, variants[i % variants.Count].Name + ".jpg")).ToList();
@@ -75,4 +84,4 @@ Console.WriteLine($"Lote: {summary.Total} imágenes en {summary.Elapsed.TotalSec
                   $"(PASS {summary.Passed}, FAIL {summary.Failed}, ERROR {summary.Errors}) con {Environment.ProcessorCount} núcleos");
 Console.WriteLine("Fallos por ROI: " + string.Join(", ", summary.FailuresByRoi.Select(k => $"{k.Key}={k.Value}")));
 Console.WriteLine("CSV: " + summary.CsvPath);
-return ok == variants.Count ? 0 : 1;
+return ok == variants.Count && pasteOk ? 0 : 1;

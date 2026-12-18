@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Argos.Vision.Imaging;
@@ -8,11 +9,14 @@ namespace Argos.Vision.Pipeline;
 
 public sealed class BatchOptions
 {
-    /// <summary>Hilos de inspección. Por defecto: núcleos - 1 (deja uno libre para la UI y la carga).</summary>
-    public int Workers { get; set; } = Math.Max(1, Environment.ProcessorCount - 1);
-    /// <summary>Hilos que leen y decodifican imágenes del disco.</summary>
-    public int Loaders { get; set; } = Math.Clamp(Environment.ProcessorCount / 4, 1, 3);
-    /// <summary>Imágenes decodificadas en espera como máximo: limita la RAM en un laptop.</summary>
+    /// <summary>
+    /// Hilos de decodificación + inspección. Por defecto, todos los hilos del procesador: corren con prioridad
+    /// baja, así que Windows y la interfaz siguen respondiendo.
+    /// </summary>
+    public int Workers { get; set; } = Environment.ProcessorCount;
+    /// <summary>Hilos que leen archivos del disco (casi no usan CPU).</summary>
+    public int Loaders { get; set; } = 2;
+    /// <summary>Archivos comprimidos en espera como máximo: limita la RAM en un laptop.</summary>
     public int QueueCapacity { get; set; } = 0; // 0 = 2 × Workers
     public string? OutputFolder { get; set; }
     public bool SaveFailImages { get; set; } = true;
@@ -38,12 +42,13 @@ public sealed class BatchSummary
 /// Inspección masiva (miles de imágenes) con patrón Productor-Consumidor en 3 etapas,
 /// unidas por colecciones concurrentes acotadas (BlockingCollection sobre ConcurrentQueue):
 ///
-///   [rutas] → Cargadores (E/S + decodificación) → cola acotada de imágenes →
-///             Inspectores (N hilos, CPU)         → cola de resultados →
+///   [rutas] → Lectores (solo disco)                      → cola acotada de archivos comprimidos →
+///             Trabajadores (N hilos: decodificar + inspeccionar) → cola de resultados →
 ///             Escritor (1 hilo: CSV, imágenes NG, estadísticas)
 ///
 /// - La capacidad acotada aplica contrapresión: si los inspectores van lentos, los cargadores
 ///   esperan, y la memoria se mantiene estable aunque sean 5000 imágenes.
+/// - En cola solo hay archivos comprimidos (pocos MB); cada hilo tiene como mucho una imagen decodificada.
 /// - OpenCV se fija a 1 hilo interno: el paralelismo es por imagen, sin sobre-suscripción.
 /// - Un único escritor evita locks sobre el archivo CSV.
 /// - Los resultados también se publican en <see cref="Results"/> (ConcurrentQueue) para que la UI
@@ -62,8 +67,22 @@ public sealed class BatchProcessor
         _options = options;
     }
 
-    private sealed record LoadedImage(string Path, Mat? Image, string? Error);
+    /// <summary>Archivo leído en un búfer alquilado (ArrayPool): sin basura de varios MB por imagen.</summary>
+    private sealed record LoadedFile(string Path, byte[]? Buffer, int Length, string? Error)
+    {
+        public void Release() { if (Buffer is not null) ArrayPool<byte>.Shared.Return(Buffer); }
+    }
     private sealed record Processed(InspectionResult Result, Mat? Overlay);
+
+    private static LoadedFile ReadFile(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+        int length = checked((int)fs.Length);
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, length));
+        try { fs.ReadExactly(buffer, 0, length); }
+        catch { ArrayPool<byte>.Shared.Return(buffer); throw; }
+        return new LoadedFile(path, buffer, length, null);
+    }
 
     public async Task<BatchSummary> RunAsync(IReadOnlyList<string> files, IProgress<BatchProgress>? progress,
         CancellationToken ct)
@@ -74,7 +93,7 @@ public sealed class BatchProcessor
 
         var paths = new BlockingCollection<string>(new ConcurrentQueue<string>(files));
         paths.CompleteAdding();
-        var images = new BlockingCollection<LoadedImage>(new ConcurrentQueue<LoadedImage>(), capacity);
+        var images = new BlockingCollection<LoadedFile>(new ConcurrentQueue<LoadedFile>(), capacity);
         var processed = new BlockingCollection<Processed>(new ConcurrentQueue<Processed>(), Math.Max(8, workers * 4));
         var failuresByRoi = new ConcurrentDictionary<string, int>();
 
@@ -104,11 +123,11 @@ public sealed class BatchProcessor
             foreach (var path in paths.GetConsumingEnumerable())
             {
                 if (ct.IsCancellationRequested) break;
-                LoadedImage item;
-                try { item = new LoadedImage(path, ImageIO.Read(path), null); }
-                catch (Exception ex) { item = new LoadedImage(path, null, ex.Message); }
+                LoadedFile item;
+                try { item = ReadFile(path); }
+                catch (Exception ex) { item = new LoadedFile(path, null, 0, ex.Message); }
                 try { images.Add(item, ct); }
-                catch (OperationCanceledException) { item.Image?.Dispose(); break; }
+                catch (OperationCanceledException) { item.Release(); break; }
             }
         }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
 
@@ -117,22 +136,34 @@ public sealed class BatchProcessor
         // --- Etapa 2: inspectores ---
         var workerTasks = Enumerable.Range(0, workers).Select(_ => Task.Factory.StartNew(() =>
         {
+            // Prioridad baja: se usa todo el procesador sin congelar la interfaz ni Windows.
+            try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch { /* no es crítico */ }
             foreach (var item in images.GetConsumingEnumerable())
             {
-                using var img = item.Image;
-                if (ct.IsCancellationRequested) continue; // drenar y liberar memoria
+                if (ct.IsCancellationRequested) { item.Release(); continue; } // drenar y liberar memoria
                 Processed p;
-                if (img is null)
+                Mat? img = null;
+                string? error = item.Error;
+                try
                 {
-                    p = new Processed(new InspectionResult
-                    {
-                        FilePath = item.Path, Status = InspectionStatus.Error, Error = item.Error
-                    }, null);
+                    if (item.Buffer is not null) img = ImageIO.Decode(item.Buffer.AsSpan(0, item.Length), item.Path);
                 }
-                else
+                catch (Exception ex) { error = ex.Message; }
+                finally { item.Release(); }
+                using (img)
                 {
-                    var output = _engine.Inspect(img, item.Path, overlayMode);
-                    p = new Processed(output.Result, output.Overlay);
+                    if (img is null)
+                    {
+                        p = new Processed(new InspectionResult
+                        {
+                            FilePath = item.Path, Status = InspectionStatus.Error, Error = error
+                        }, null);
+                    }
+                    else
+                    {
+                        var output = _engine.Inspect(img, item.Path, overlayMode);
+                        p = new Processed(output.Result, output.Overlay);
+                    }
                 }
                 try { processed.Add(p, CancellationToken.None); }
                 catch { p.Overlay?.Dispose(); }
